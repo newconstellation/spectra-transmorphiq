@@ -171,10 +171,12 @@ public:
         double rest = x;
         for (size_t s = 0; s < 3; ++s)
         {
-            const auto lo = lp[s][1].lowPass (c[s], lp[s][0].lowPass (c[s], rest));
-            const auto hi = hp[s][1].highPass (c[s], hp[s][0].highPass (c[s], rest));
-            out[s] = lo;
-            rest = hi;
+            // The first Butterworth of the low and the high side see the same
+            // input with the same coefficients: one SVF gives both.
+            double lp1, bp1, hp1;
+            first[s].tick (c[s], rest, lp1, bp1, hp1);
+            out[s] = lowSecond[s].lowPass (c[s], lp1);
+            rest = highSecond[s].highPass (c[s], hp1);
         }
         out[3] = rest;
 
@@ -185,11 +187,8 @@ public:
 
     void reset() noexcept
     {
-        for (auto& stage : lp)
-            for (auto& f : stage)
-                f.reset();
-        for (auto& stage : hp)
-            for (auto& f : stage)
+        for (auto* stage : { &first, &lowSecond, &highSecond })
+            for (auto& f : *stage)
                 f.reset();
         ap0a.reset();
         ap0b.reset();
@@ -222,8 +221,91 @@ public:
     }
 
 private:
-    std::array<std::array<SvfState, 2>, 3> lp {}, hp {};
+    std::array<SvfState, 3> first {}, lowSecond {}, highSecond {};
     SvfState ap0a, ap0b, ap1;
+};
+
+/** Two channels of Crossover4 (Mid and Side) in lock step, laid out so the
+    compiler can run both lanes in one SIMD register (SSE2 / NEON). The same
+    arithmetic as Crossover4, lane by lane (identical up to how the compiler
+    fuses multiply-adds). */
+class Crossover4Pair
+{
+public:
+    static constexpr int numBands = Crossover4::numBands;
+    using Lanes = std::array<double, 2>;
+    using Bands = std::array<Lanes, numBands>;   // [band][lane]
+
+    void process (const Lanes& x, const std::array<SvfCoefficients, 3>& c, Bands& out) noexcept
+    {
+        Lanes rest = x;
+        for (size_t s = 0; s < 3; ++s)
+        {
+            Lanes lp1, hp1, lp2, hp2;
+            first[s].tick (c[s], rest, &lp1, &hp1);
+            lowSecond[s].tick (c[s], lp1, &lp2, nullptr);
+            highSecond[s].tick (c[s], hp1, nullptr, &hp2);
+            out[s] = lp2;
+            rest = hp2;
+        }
+        out[3] = rest;
+        out[0] = ap0b.allPass (c[2], ap0a.allPass (c[1], out[0]));
+        out[1] = ap1.allPass (c[2], out[1]);
+    }
+
+    void reset() noexcept
+    {
+        for (auto* stage : { &first, &lowSecond, &highSecond })
+            for (auto& f : *stage)
+                f.reset();
+        ap0a.reset();
+        ap0b.reset();
+        ap1.reset();
+    }
+
+private:
+    struct State
+    {
+        Lanes ic1 {}, ic2 {};
+
+        void tick (const SvfCoefficients& c, const Lanes& x, Lanes* lp, Lanes* hp) noexcept
+        {
+            Lanes v1, v2;
+            for (size_t i = 0; i < 2; ++i)
+            {
+                const auto v3 = x[i] - ic2[i];
+                v1[i] = c.a1 * ic1[i] + c.a2 * v3;
+                v2[i] = ic2[i] + c.a2 * ic1[i] + c.a3 * v3;
+                ic1[i] = 2.0 * v1[i] - ic1[i];
+                ic2[i] = 2.0 * v2[i] - ic2[i];
+            }
+            if (lp != nullptr)
+                *lp = v2;
+            if (hp != nullptr)
+                for (size_t i = 0; i < 2; ++i)
+                    (*hp)[i] = x[i] - SvfCoefficients::k * v1[i] - v2[i];
+        }
+
+        Lanes allPass (const SvfCoefficients& c, const Lanes& x) noexcept
+        {
+            Lanes out;
+            for (size_t i = 0; i < 2; ++i)
+            {
+                const auto v3 = x[i] - ic2[i];
+                const auto v1 = c.a1 * ic1[i] + c.a2 * v3;
+                const auto v2 = ic2[i] + c.a2 * ic1[i] + c.a3 * v3;
+                ic1[i] = 2.0 * v1 - ic1[i];
+                ic2[i] = 2.0 * v2 - ic2[i];
+                out[i] = x[i] - 2.0 * SvfCoefficients::k * v1;
+            }
+            return out;
+        }
+
+        void reset() noexcept { ic1 = {}; ic2 = {}; }
+    };
+
+    std::array<State, 3> first {}, lowSecond {}, highSecond {};
+    State ap0a, ap0b, ap1;
 };
 
 /** The crossover's neutral sum on its own, AP(xo1) * AP(xo2) * AP(xo3): puts

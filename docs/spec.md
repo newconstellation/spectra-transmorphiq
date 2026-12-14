@@ -156,6 +156,26 @@ In the full plugin at the default drive: 0.19 / 0.16 / 0.07 / 0.00 %.
   (in phase up to 18 kHz). Reported latency is now 2 (1x), 50/61 (max
   quality 2x/4x) and 32/39 (standard).
 
+## CPU
+
+`tm_bench` (tests/ProcessorBench.cpp, built with the plugin, not run by
+ctest) renders 20 s of programme-like audio through set scenarios and prints
+ms per second of audio. macOS CI runs it as an informational step. Pass an
+output path to dump the audio, so two builds can be compared sample for
+sample (`cmp`).
+
+What keeps it down:
+- The crossover runs Mid and Side as two lanes of one SIMD register
+  (`Crossover4Pair`), and each split's first Butterworth stage is shared by
+  its low and high sides.
+- The transient shaper's followers always run (so an amount turned up starts
+  from the real envelope), but the dB maths and gain only run when an amount
+  is set or a gain is still settling.
+- A band's saturator at Sat Mix 0 (or off) only pads the clean band. Its
+  harmonics projection and auto-gain meter run only while they are heard,
+  its smoothers are skipped once settled, and the ADAA reuses the previous
+  sample's antiderivative when the curve has not moved.
+
 ## Parameters
 
 IDs are permanent from the first build J tests. Band prefixes `b1` (Low),

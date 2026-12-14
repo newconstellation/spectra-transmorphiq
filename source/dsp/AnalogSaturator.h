@@ -157,6 +157,10 @@ private:
     double env = 0.0, slowEnv = 0.0, play = 0.0;
     double previousInput = 0.0;   // the curve's input one sample ago (ADAA)
     double asymmetry = 0.0;
+    // F(k x1 + b) from the previous sample (ADAA), with the curve it was taken on.
+    double cachedIntegral = 0.0, cachedBias = 0.0, cachedGain = 1.0;
+    int cachedBase = -1;
+    bool cachedValid = false;
     HalfSampleDelay cleanDelay;   // lines the clean part up with the ADAA output
     bool selfErasureOn = true;
     OnePole hfSplit, fluxPre, fluxPost;

@@ -76,8 +76,7 @@ public:
 
     void reset() noexcept
     {
-        for (auto& x : splitters)
-            x.reset();
+        splitter.reset();
         for (auto& t : shapers)
             t.reset();
         for (auto& t : saturators)
@@ -142,7 +141,7 @@ public:
     /** In place on Mid and Side (side may be null for mono). */
     void process (float* mid, float* side, int numSamples) noexcept
     {
-        Crossover4::Bands bm {}, bs {};
+        Crossover4Pair::Bands split {};
         for (int i = 0; i < numSamples; ++i)
         {
             smoother.next (coefficients);
@@ -150,15 +149,14 @@ public:
             stepOrder();
             const bool saturationFirst = order == Order::saturationFirst;
 
-            splitters[0].process (mid[i], coefficients, bm);
-            if (side != nullptr)
-                splitters[1].process (side[i], coefficients, bs);
+            splitter.process ({ static_cast<double> (mid[i]), side != nullptr ? static_cast<double> (side[i]) : 0.0 },
+                              coefficients, split);
 
             double m = 0.0, s = 0.0;
             for (size_t b = 0; b < numBands; ++b)
             {
-                auto bandMid = static_cast<float> (bm[b]);
-                auto bandSide = side != nullptr ? static_cast<float> (bs[b]) : 0.0f;
+                auto bandMid = static_cast<float> (split[b][0]);
+                auto bandSide = side != nullptr ? static_cast<float> (split[b][1]) : 0.0f;
                 if (saturationFirst)
                     saturators[b].process (bandMid, bandSide);
                 shapers[b].process (bandMid, bandSide);
@@ -236,7 +234,7 @@ private:
     CrossoverFrequencies crossovers;
     CrossoverSmoother smoother;
     std::array<SvfCoefficients, 3> coefficients {};
-    std::array<Crossover4, 2> splitters;
+    Crossover4Pair splitter;   // Mid and Side together
     std::array<TransientShaper, numBands> shapers;
     std::array<BandSaturator, numBands> saturators;
     Order order = Order::transientFirst, targetOrder = Order::transientFirst;

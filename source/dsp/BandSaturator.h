@@ -117,6 +117,8 @@ public:
         harmonics = settings.harmonicsOnly ? 1.0 : 0.0;
         autoWeight = settings.autoGain ? 1.0 : 0.0;
         incoming = 1.0;
+        inverseDrive = 1.0 / drive;
+        settled = true;
     }
 
     void process (float& midSample, float& sideSample) noexcept
@@ -131,13 +133,18 @@ public:
         const bool running = mix[0] > 0.0 || mix[1] > 0.0 || targetMix[0] > 0.0 || targetMix[1] > 0.0;
         if (! running)
         {
+            // Sat Mix at 0 (or the band off): only the clean band, padded.
             if (! idle)
             {
                 idle = true;
                 for (auto& inst : instances)
                     resetInstance (inst);
                 resetMeasurements();
+                projecting = measuring = false;
             }
+            midSample = static_cast<float> (pads[0].process (c[0]));
+            sideSample = static_cast<float> (pads[1].process (c[1]));
+            return;
         }
         else
         {
@@ -147,7 +154,23 @@ public:
                 saturate (instances[(size_t) (active ^ 1)], in, 1.0 - incoming, r);
         }
 
-        double inPower = 0.0, outPower = 0.0, wet[2], h[2];
+        // The harmonics projection and the auto-gain measurement only run
+        // while they are heard (they restart when they come back).
+        const bool project = harmonics > 0.0 || settings.harmonicsOnly;
+        const bool measure = autoWeight > 0.0 || settings.autoGain;
+        if (project != projecting)
+        {
+            projection = {};
+            projecting = project;
+        }
+        if (measure != measuring)
+        {
+            msIn = msOut = 0.0;
+            matchGain = 1.0;
+            measuring = measure;
+        }
+
+        double inPower = 0.0, outPower = 0.0, wet[2], h[2] { 0.0, 0.0 };
         for (size_t ch = 0; ch < 2; ++ch)
         {
             // DC block the distortion only: the bias's offset goes, the clean band stays.
@@ -160,22 +183,28 @@ public:
             wet[ch] = c[ch] + r[ch];
 
             // Harmonics: the residual less its part in phase with the clean band.
-            auto& p = projection[ch];
-            p.cross = r[ch] * c[ch] + projectionCoefficient * (p.cross - r[ch] * c[ch]);
-            p.power = c[ch] * c[ch] + projectionCoefficient * (p.power - c[ch] * c[ch]);
-            h[ch] = r[ch] - p.cross / (p.power + 1.0e-12) * c[ch];
+            if (project)
+            {
+                auto& p = projection[ch];
+                p.cross = r[ch] * c[ch] + projectionCoefficient * (p.cross - r[ch] * c[ch]);
+                p.power = c[ch] * c[ch] + projectionCoefficient * (p.power - c[ch] * c[ch]);
+                h[ch] = r[ch] - p.cross / (p.power + 1.0e-12) * c[ch];
+            }
 
-            if (settings.applies[ch])
+            if (measure && settings.applies[ch])
             {
                 inPower += c[ch] * c[ch];
                 outPower += wet[ch] * wet[ch];
             }
         }
 
-        msIn = inPower + autoGainCoefficient * (msIn - inPower);
-        msOut = outPower + autoGainCoefficient * (msOut - outPower);
-        constexpr double silence = 1.0e-10;   // -100 dB: silence gives a ratio of 1
-        matchGain = std::clamp (std::sqrt ((msIn + silence) / (msOut + silence)), minAutoGain, maxAutoGain);
+        if (measure)
+        {
+            msIn = inPower + autoGainCoefficient * (msIn - inPower);
+            msOut = outPower + autoGainCoefficient * (msOut - outPower);
+            constexpr double silence = 1.0e-10;   // -100 dB: silence gives a ratio of 1
+            matchGain = std::clamp (std::sqrt ((msIn + silence) / (msOut + silence)), minAutoGain, maxAutoGain);
+        }
 
         const auto parallelGain = autoWeight * matchGain + (1.0 - autoWeight) * drive;
         const auto harmonicsGain = autoWeight + (1.0 - autoWeight) * drive;
@@ -232,7 +261,7 @@ private:
         {
             auto& s = inst.sat[ch];
             s.setAsymmetry (asymmetry);
-            d[ch] = s.process (drive * x[ch], inst.character) / drive - inst.clean[ch].process (x[ch]);
+            d[ch] = s.process (drive * x[ch], inst.character) * inverseDrive - inst.clean[ch].process (x[ch]);
         }
         if (lr)
         {
@@ -251,6 +280,7 @@ private:
         targetDrive = std::pow (10.0, std::clamp (settings.driveDb, -48.0, 48.0) / 20.0);
         for (size_t ch = 0; ch < 2; ++ch)
             targetMix[ch] = settings.applies[ch] ? std::clamp (settings.mix, 0.0, 1.0) : 0.0;
+        settled = false;
     }
 
     static double glide (double value, double target, double coefficient) noexcept
@@ -260,13 +290,25 @@ private:
 
     void step() noexcept
     {
+        if (settled)
+            return;
         drive = glide (drive, targetDrive, smoothing);
+        inverseDrive = 1.0 / drive;
         asymmetry = glide (asymmetry, settings.asymmetry, smoothing);
         for (size_t ch = 0; ch < 2; ++ch)
             mix[ch] = glide (mix[ch], targetMix[ch], smoothing);
         harmonics = glide (harmonics, settings.harmonicsOnly ? 1.0 : 0.0, smoothing);
         autoWeight = glide (autoWeight, settings.autoGain ? 1.0 : 0.0, smoothing);
         incoming = std::min (1.0, incoming + fadeStep);
+        settled = isSettled();
+    }
+
+    bool isSettled() const noexcept
+    {
+        auto at = [] (double v, double t) { return ! (v < t) && ! (t < v); };
+        return at (drive, targetDrive) && at (asymmetry, settings.asymmetry) && at (mix[0], targetMix[0])
+            && at (mix[1], targetMix[1]) && at (harmonics, settings.harmonicsOnly ? 1.0 : 0.0)
+            && at (autoWeight, settings.autoGain ? 1.0 : 0.0) && incoming >= 1.0;
     }
 
     double rate = 48000.0, smoothing = 0.0, autoGainCoefficient = 0.0, projectionCoefficient = 0.0;
@@ -282,7 +324,10 @@ private:
     std::array<DcBlock, 2> dcBlock {};
     std::array<Projection, 2> projection {};
     double msIn = 0.0, msOut = 0.0, matchGain = 1.0;
+    bool projecting = true, measuring = true;
 
+    bool settled = false;
+    double inverseDrive = 2.0;
     double targetDrive = 0.5, drive = 0.5, asymmetry = 0.0, harmonics = 0.0, autoWeight = 1.0;
     std::array<double, 2> targetMix { 1.0, 1.0 }, mix { 1.0, 1.0 };
 };
