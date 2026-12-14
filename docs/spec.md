@@ -122,6 +122,40 @@ every character sounds as specified above.
 Auto-gain (on by default) compensates the drive so Drive changes colour, not
 loudness: within 1 dB RMS across the range.
 
+### As built (Saturation PR)
+
+THD on a −12 dBFS 1 kHz sine at 2x, the real saturator with its layers
+(`AnalogSaturatorTests`), at 50 / 70 / 85 % travel: Tape 0.38 / 2.5 / 12 %,
+Tube 0.37 / 3.1 / 22 %, Iron 0.20 / 2.1 / 11 %, Clip 0.00 / 0.00 / 9.9 %.
+In the full plugin at the default drive: 0.19 / 0.16 / 0.07 / 0.00 %.
+
+- Drive in, divide out: each band's saturator sees band × drive and its
+  output is divided by the drive again, so small signals keep unity gain.
+  `drive_all` adds to every band's drive.
+- Auto-gain on: a slow (300 ms) RMS match of the saturated band to the clean
+  band, limited to ±12 dB. Off: the drive gain stays in (louder as it is
+  pushed, quieter below 0 dB), as on hardware.
+- Blend Parallel: Sat Mix crossfades the band from clean to saturated.
+  Blend Harmonics: the clean band stays as it is and Sat Mix adds only the
+  distortion products, i.e. the residual (saturated − clean) less its part in
+  phase with the clean band (a running least-squares projection, 50 ms), so
+  the band's own level and dynamics are not squashed.
+- Stereo bands saturate Left and Right; M|S bands Mid and Side; Mid or Side
+  bands only that channel. Off bands pass clean, with the same latency.
+- Asymmetry: + adds a level-dependent bias, a·(0.05 + 0.45·e²), before any
+  curve (normalised to unity slope); − scales the character's own bias by
+  (1 + a) and drives the curve up to +3 dB harder (divided out after). The
+  bias's DC is removed by a 3 Hz DC blocker on the residual only.
+- Character and Stereo↔M/S changes crossfade over 10 ms between two
+  saturator instances; drive, asymmetry, Sat Mix, blend and auto-gain glide
+  (20 ms). The Order switch dips the band sum (5 ms out, switch, 5 ms in):
+  crossfading would need both orders running with their own state.
+- Latency: the ADAA half-sample plus `LatencyPad` give 2 samples at 1x and
+  1 at 2x/4x, on every band. At 1x the pad is two Thiran allpasses, so the
+  Mix's dry side runs the same chain in place of its last 2 samples of delay
+  (in phase up to 18 kHz). Reported latency is now 2 (1x), 50/61 (max
+  quality 2x/4x) and 32/39 (standard).
+
 ## Parameters
 
 IDs are permanent from the first build J tests. Band prefixes `b1` (Low),

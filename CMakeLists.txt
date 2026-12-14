@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SPECTRA_TRANSMORPHIQ VERSION 0.0.4 LANGUAGES C CXX)
+project(SPECTRA_TRANSMORPHIQ VERSION 0.0.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,16 +13,20 @@ option(SH_BUILD_PLUGIN "Build the JUCE plugin (needs JUCE)" ON)
 option(SH_COPY_PLUGIN "Copy the built plugin into the user plug-in folders" OFF)
 
 # ---------------------------------------------------------------------------
-# DSP core: plain C++, no JUCE, unit tested on its own. Header only until the
-# crossover, transient shaper and saturator arrive.
+# DSP core: plain C++, no JUCE, unit tested on its own. Mostly headers
+# (Crossover, BandEngine, TransientShaper, BandSaturator, BypassSwitch,
+# LatencyDelay); the saturator's curves are compiled once here.
 # ---------------------------------------------------------------------------
-add_library(tm_dsp INTERFACE)   # Crossover, BandEngine, TransientShaper, BypassSwitch, LatencyDelay (headers)
-target_include_directories(tm_dsp INTERFACE source)
+add_library(tm_dsp STATIC source/dsp/AnalogSaturator.cpp)
+target_include_directories(tm_dsp PUBLIC source)
+target_compile_features(tm_dsp PUBLIC cxx_std_20)
+set_target_properties(tm_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 set(TM_WARNINGS -Wall -Wextra -Wpedantic -Wshadow)
 if(MSVC)
     set(TM_WARNINGS /W4)
 endif()
+target_compile_options(tm_dsp PRIVATE ${TM_WARNINGS})
 
 include(FetchContent)
 
@@ -111,7 +115,9 @@ if(SH_BUILD_TESTS)
         tests/BypassSwitchTests.cpp
         tests/LatencyDelayTests.cpp
         tests/CrossoverTests.cpp
-        tests/TransientShaperTests.cpp)
+        tests/TransientShaperTests.cpp
+        tests/AnalogSaturatorTests.cpp
+        tests/BandSaturatorTests.cpp)
     target_link_libraries(tm_dsp_tests PRIVATE tm_dsp GTest::gtest_main)
     target_compile_options(tm_dsp_tests PRIVATE ${TM_WARNINGS})
     include(GoogleTest)
