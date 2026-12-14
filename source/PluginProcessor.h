@@ -2,6 +2,7 @@
 
 #include "Parameters.h"
 #include "PresetManager.h"
+#include "dsp/BandEngine.h"
 #include "dsp/BypassSwitch.h"
 #include "dsp/LatencyDelay.h"
 
@@ -13,11 +14,10 @@ namespace tmq
 
 /** SPECTRA | TRANSMORPHIQ.
 
-    Skeleton: the full signal frame (input gain, Mid/Side, one oversampling
-    stage, width, global mix against a latency-matched dry path, output trim,
-    bypass dip) with the complete parameter set. The band engine (crossover,
-    transient shaper, saturation) plugs in between the up- and downsampler in
-    the next milestones; until then the oversampled signal passes untouched.
+    Input gain, Mid/Side, one oversampling stage around the band engine
+    (crossover, per-band routing and trim; the transient shaper and the
+    saturator join it in the next milestones), width, global Mix against a
+    latency- and phase-matched dry path, output trim, bypass dip.
 */
 class TransmorphiqProcessor final : public juce::AudioProcessor
 {
@@ -60,8 +60,7 @@ public:
     float takeOutputPeak (int channel) noexcept { return outputPeaks[static_cast<size_t> (channel & 1)].exchange (0.0f); }
 
     /** Solo one band (0..3) to hear only its region, or -1 for none. A
-        monitoring aid: not a parameter, not saved, not automatable. Takes
-        effect once the crossover is in. */
+        monitoring aid: not a parameter, not saved, not automatable. */
     void setSoloBand (int band) noexcept { soloBand.store (band); }
     int getSoloBand() const noexcept { return soloBand.load(); }
 
@@ -76,6 +75,7 @@ public:
 
 private:
     void updateFromParameters() noexcept;
+    dsp::CrossoverFrequencies currentCrossovers() const noexcept;
     void updateLatency();
     void processWet (float* mid, float* side, int numSamples) noexcept;
     void processBypassed (juce::AudioBuffer<float>&, int numChannels) noexcept;
@@ -86,6 +86,9 @@ private:
     std::atomic<float>* width = nullptr;
     std::atomic<float>* mix = nullptr;
     std::atomic<float>* oversampling = nullptr;
+    std::array<std::atomic<float>*, 3> crossoverParams {};
+    struct BandParams { std::atomic<float>* on = nullptr; std::atomic<float>* mode = nullptr; std::atomic<float>* trim = nullptr; };
+    std::array<BandParams, numBands> bandParams {};
     juce::AudioParameterBool* bypassParam = nullptr;
 
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> inputGainSmoothed, outputGainSmoothed;
@@ -106,6 +109,13 @@ private:
     dsp::LatencyDelay dryDelay;
     // Pads the oversampler's fractional latency, at the oversampled rate.
     dsp::LatencyDelay oversampledPad;
+
+    // The band engine runs at the oversampled rate. The Mix's dry path gets
+    // the crossover's allpass (at the base rate) so the two blend in phase.
+    dsp::BandEngine engine;
+    dsp::CrossoverSmoother drySmoother;
+    std::array<dsp::SvfCoefficients, 3> dryCoefficients {};
+    std::array<dsp::CrossoverAllpass, 2> dryAllpass;
     bool suspended = false;
 
     std::array<std::atomic<float>, 2> inputPeaks {}, outputPeaks {};
