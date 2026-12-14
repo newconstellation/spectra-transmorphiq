@@ -123,6 +123,23 @@ TEST_F (ProcessorTest, DriveKnobsStartInTheirCleanRange)
     EXPECT_NEAR (speed->convertFrom0to1 (0.5f), 1.0f, 0.01f);
 }
 
+TEST_F (ProcessorTest, BipolarAmountsAreExactlyZeroAtTheirDefault)
+{
+    // A neutral shaper or asymmetry must see exactly 0, also after a trip
+    // through the normalised value a host or preset sends.
+    for (int b = 0; b < tmq::numBands; ++b)
+        for (auto* suffix : { "atk", "sus", "satk", "ssus", "asym" })
+        {
+            const auto id = tmq::bandParamId (b, suffix);
+            auto* p = processor.apvts.getParameter (id);
+            EXPECT_EQ (valueOf (processor, id), 0.0f) << id;
+            EXPECT_EQ (p->convertFrom0to1 (p->getDefaultValue()), 0.0f) << id;
+            setParam (processor, id, 37.0f);
+            p->setValueNotifyingHost (p->getDefaultValue());
+            EXPECT_EQ (valueOf (processor, id), 0.0f) << id;
+        }
+}
+
 TEST_F (ProcessorTest, OversamplingIsNotAutomatable)
 {
     EXPECT_FALSE (processor.apvts.getParameter ("os")->isAutomatable());
