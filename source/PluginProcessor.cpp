@@ -1,0 +1,325 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+namespace tmq
+{
+
+namespace
+{
+    constexpr double rampSeconds = 0.02;
+    constexpr int stateVersion = 1;
+
+    /** Raises a peak hold the UI resets with exchange(0). */
+    void storePeak (std::atomic<float>& peak, float value) noexcept
+    {
+        auto current = peak.load (std::memory_order_relaxed);
+        while (value > current && ! peak.compare_exchange_weak (current, value, std::memory_order_relaxed)) {}
+    }
+
+    float peakOf (const float* data, int numSamples) noexcept
+    {
+        const auto range = juce::FloatVectorOperations::findMinAndMax (data, numSamples);
+        return juce::jmax (range.getEnd(), -range.getStart());
+    }
+}
+
+TransmorphiqProcessor::TransmorphiqProcessor()
+    : AudioProcessor (BusesProperties()
+                          .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMS", createParameterLayout())
+{
+    auto raw = [this] (const char* id) { return apvts.getRawParameterValue (id); };
+    inputGain    = raw (ids::inputGain);
+    outputGain   = raw (ids::outputGain);
+    width        = raw (ids::width);
+    mix          = raw (ids::mix);
+    oversampling = raw (ids::oversampling);
+    bypassParam  = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ids::bypass));
+
+    using OS = juce::dsp::Oversampling<float>;
+    for (size_t design = 0; design < 2; ++design)
+        for (size_t i = 0; i < 2; ++i)
+        {
+            // Not JUCE's integer-latency option: its fractional delay is an
+            // interpolator whose delay drifts at high frequencies, which combs
+            // against the dry path. See updateLatency() for the exact pad.
+            oversamplers[design][i] = std::make_unique<OS> (2, i + 1, OS::filterHalfBandFIREquiripple, design == 0, false);
+        }
+}
+
+bool TransmorphiqProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono())
+        return false;
+    return layouts.getMainInputChannelSet() == out;
+}
+
+void TransmorphiqProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    currentSampleRate = sampleRate;
+
+    inputGainSmoothed.reset (sampleRate, rampSeconds);
+    outputGainSmoothed.reset (sampleRate, rampSeconds);
+    widthSmoothed.reset (sampleRate, rampSeconds);
+    mixSmoothed.reset (sampleRate, rampSeconds);
+    inputGainSmoothed.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (inputGain->load()));
+    outputGainSmoothed.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (outputGain->load()));
+    widthSmoothed.setCurrentAndTargetValue (width->load() / 100.0f);
+    mixSmoothed.setCurrentAndTargetValue (mix->load() / 100.0f);
+    bypassSwitch.prepare (sampleRate, bypassParam->get());
+
+    const auto maxBlock = juce::jmax (1, samplesPerBlock);
+    dryBuffer.setSize (2, maxBlock);
+
+    int maxLatency = 0;
+    for (auto& set : oversamplers)
+        for (auto& os : set)
+        {
+            os->initProcessing (static_cast<size_t> (maxBlock));
+            os->reset();
+            maxLatency = juce::jmax (maxLatency, (int) std::ceil (os->getLatencyInSamples()));
+        }
+    dryDelay.prepare (maxLatency);
+    oversampledPad.prepare (4);
+    oversamplingIndex = -1;  // force updateLatency() to apply
+    suspended = false;
+
+    updateFromParameters();
+    updateLatency();
+}
+
+void TransmorphiqProcessor::updateLatency()
+{
+    const auto index = juce::jlimit (0, 2, juce::roundToInt (oversampling->load()));
+    const auto design = oversamplingFilter.load();
+    if (index == oversamplingIndex && design == activeFilter)
+        return;
+
+    oversamplingIndex = index;
+    activeFilter = design;
+    // The filters' latency can end in a fraction of a base-rate sample (4x
+    // max quality: 59.5). That fraction is a whole number of oversampled
+    // samples, so an integer delay at the oversampled rate pads it out
+    // exactly, and the dry path stays an integer delay.
+    int latency = 0, pad = 0;
+    if (index > 0)
+    {
+        const auto factor = 1 << index;
+        const auto raw = static_cast<double> (oversampler().getLatencyInSamples());
+        latency = static_cast<int> (std::ceil (raw - 1.0e-6));
+        pad = juce::roundToInt ((latency - raw) * factor);
+        jassert (std::abs ((latency - raw) * factor - pad) < 1.0e-3);
+        oversampler().reset();
+    }
+    oversampledPad.setDelay (pad);
+    oversampledPad.reset();
+    dryDelay.setDelay (latency);
+    setLatencySamples (latency);
+    bypassSwitch.setLatency (latency);
+}
+
+void TransmorphiqProcessor::reset()
+{
+    for (auto& set : oversamplers)
+        for (auto& os : set)
+            os->reset();
+    dryDelay.reset();
+    oversampledPad.reset();
+}
+
+void TransmorphiqProcessor::updateFromParameters() noexcept
+{
+    inputGainSmoothed.setTargetValue (juce::Decibels::decibelsToGain (inputGain->load()));
+    outputGainSmoothed.setTargetValue (juce::Decibels::decibelsToGain (outputGain->load()));
+    widthSmoothed.setTargetValue (width->load() / 100.0f);
+    mixSmoothed.setTargetValue (mix->load() / 100.0f);
+    bypassSwitch.setBypassed (bypassParam->get());
+}
+
+void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const auto numIn = getTotalNumInputChannels();
+    for (auto ch = numIn; ch < getTotalNumOutputChannels(); ++ch)
+        buffer.clear (ch, 0, buffer.getNumSamples());
+
+    const auto numChannels = juce::jmin (numIn, 2);
+    if (numChannels == 0 || buffer.getNumSamples() == 0)
+        return;
+
+    updateFromParameters();
+    updateLatency();
+
+    const bool stereo = numChannels == 2;
+    const auto chunkSize = dryBuffer.getNumSamples();
+
+    // Fully bypassed: the output is the delayed dry signal, so skip the
+    // processing. On the way back it restarts from clean state while the
+    // output is muted (see BypassSwitch), so its settling is never heard.
+    if (bypassSwitch.isFullyBypassed())
+    {
+        processBypassed (buffer, numChannels);
+        return;
+    }
+    if (suspended)
+    {
+        resetProcessingPath();
+        bypassSwitch.processingRestarted();
+        suspended = false;
+    }
+
+    // Hosts may send a bigger block than promised: work in chunks, never allocate.
+    for (int start = 0; start < buffer.getNumSamples(); start += chunkSize)
+    {
+        const auto n = juce::jmin (chunkSize, buffer.getNumSamples() - start);
+        float* left = buffer.getWritePointer (0, start);
+        float* right = stereo ? buffer.getWritePointer (1, start) : nullptr;
+
+        for (int ch = 0; ch < numChannels; ++ch)
+            dryBuffer.copyFrom (ch, 0, buffer, ch, start, n);
+
+        // Input gain, then encode to Mid/Side in place (left = Mid, right = Side).
+        float inPeakL = 0.0f, inPeakR = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto g = inputGainSmoothed.getNextValue();
+            left[i] *= g;
+            inPeakL = juce::jmax (inPeakL, std::abs (left[i]));
+            if (stereo)
+            {
+                right[i] *= g;
+                inPeakR = juce::jmax (inPeakR, std::abs (right[i]));
+                const auto l = left[i], r = right[i];
+                left[i] = 0.5f * (l + r);
+                right[i] = 0.5f * (l - r);
+            }
+        }
+        storePeak (inputPeaks[0], inPeakL);
+        storePeak (inputPeaks[1], stereo ? inPeakR : inPeakL);
+
+        processWet (left, right, n);
+
+        // Width and decode back to L/R.
+        if (stereo)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const auto m = left[i], s = right[i] * widthSmoothed.getNextValue();
+                left[i] = m + s;
+                right[i] = m - s;
+            }
+        }
+        else
+        {
+            widthSmoothed.skip (n);
+        }
+
+        // Global mix against the (latency-aligned) dry input, output trim,
+        // and the bypass dip.
+        for (int ch = 0; ch < numChannels; ++ch)
+            dryDelay.process (ch, dryBuffer.getWritePointer (ch), n);
+        const float* dryL = dryBuffer.getReadPointer (0);
+        const float* dryR = stereo ? dryBuffer.getReadPointer (1) : nullptr;
+
+        float outPeakL = 0.0f, outPeakR = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto wetAmount = mixSmoothed.getNextValue();
+            const auto out = outputGainSmoothed.getNextValue();
+            float wet, dry;
+            bypassSwitch.next (wet, dry);
+
+            // At 100 % the dry term is skipped, so the defaults stay bit transparent.
+            auto blend = [wetAmount] (float w, float d) { return wetAmount >= 1.0f ? w : d + wetAmount * (w - d); };
+            left[i] = wet * blend (left[i], dryL[i]) * out + dry * dryL[i];
+            outPeakL = juce::jmax (outPeakL, std::abs (left[i]));
+            if (stereo)
+            {
+                right[i] = wet * blend (right[i], dryR[i]) * out + dry * dryR[i];
+                outPeakR = juce::jmax (outPeakR, std::abs (right[i]));
+            }
+        }
+        storePeak (outputPeaks[0], outPeakL);
+        storePeak (outputPeaks[1], stereo ? outPeakR : outPeakL);
+    }
+}
+
+void TransmorphiqProcessor::processWet (float* mid, float* side, int numSamples) noexcept
+{
+    if (oversamplingIndex == 0)
+        return;   // the band engine will run here at the base rate
+
+    float* channels[2] = { mid, side };
+    juce::dsp::AudioBlock<float> block (channels, side != nullptr ? 2u : 1u, static_cast<size_t> (numSamples));
+    auto& os = oversampler();
+    auto up = os.processSamplesUp (block);
+    for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
+        oversampledPad.process (static_cast<int> (ch), up.getChannelPointer (ch), static_cast<int> (up.getNumSamples()));
+    // The band engine will run here, at the oversampled rate.
+    os.processSamplesDown (block);
+}
+
+void TransmorphiqProcessor::resetProcessingPath() noexcept
+{
+    // Everything but the dry path, which kept running while bypassed.
+    if (oversamplingIndex > 0)
+        oversampler().reset();
+    oversampledPad.reset();
+}
+
+void TransmorphiqProcessor::processBypassed (juce::AudioBuffer<float>& buffer, int numChannels) noexcept
+{
+    suspended = true;
+    const auto numSamples = buffer.getNumSamples();
+
+    // The input meter shows the input after the input gain, as when processing.
+    const auto inGain = inputGainSmoothed.getCurrentValue();
+    const auto inL = peakOf (buffer.getReadPointer (0), numSamples);
+    const auto inR = numChannels > 1 ? peakOf (buffer.getReadPointer (1), numSamples) : inL;
+    storePeak (inputPeaks[0], inL * inGain);
+    storePeak (inputPeaks[1], inR * inGain);
+
+    // Keep the smoothers in step with the parameters.
+    inputGainSmoothed.skip (numSamples);
+    outputGainSmoothed.skip (numSamples);
+    widthSmoothed.skip (numSamples);
+    mixSmoothed.skip (numSamples);
+
+    for (int ch = 0; ch < numChannels; ++ch)
+        dryDelay.process (ch, buffer.getWritePointer (ch), numSamples);
+
+    const auto outL = peakOf (buffer.getReadPointer (0), numSamples);
+    storePeak (outputPeaks[0], outL);
+    storePeak (outputPeaks[1], numChannels > 1 ? peakOf (buffer.getReadPointer (1), numSamples) : outL);
+}
+
+juce::AudioProcessorEditor* TransmorphiqProcessor::createEditor()
+{
+    return new TransmorphiqEditor (*this);
+}
+
+void TransmorphiqProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    state.setProperty ("stateVersion", stateVersion, nullptr);
+    if (auto xml = state.createXml())
+        copyXmlToBinary (*xml, destData);
+}
+
+void TransmorphiqProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    // stateVersion is kept in the tree so later versions can migrate old sessions here.
+    if (auto xml = getXmlFromBinary (data, sizeInBytes))
+        if (xml->hasTagName (apvts.state.getType()))
+            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+}
+
+} // namespace tmq
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new tmq::TransmorphiqProcessor();
+}

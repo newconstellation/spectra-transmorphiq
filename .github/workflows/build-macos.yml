@@ -1,0 +1,72 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache CMake dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure (universal arm64 + x86_64)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DSH_COPY_PLUGIN=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Prototype checks (crossover, transient shaper, THD)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy matplotlib
+          .venv/bin/python prototype/transmorphiq_proto.py
+
+      - name: auval
+        run: |
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i Sptr || true
+          auval -strict -v aufx Tmq1 Sptr
+
+      - name: pluginval (VST3 and AU)
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          PV=pluginval.app/Contents/MacOS/pluginval
+          $PV --strictness-level 8 --skip-gui-tests --validate-in-process \
+            "build/SpectraTransmorphiq_artefacts/Release/VST3/SPECTRA TRANSMORPHIQ.vst3"
+          $PV --strictness-level 8 --skip-gui-tests --validate-in-process \
+            "build/SpectraTransmorphiq_artefacts/Release/AU/SPECTRA TRANSMORPHIQ.component"
+
+      - name: Upload plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPECTRA-TRANSMORPHIQ-macOS-unsigned
+          path: |
+            build/SpectraTransmorphiq_artefacts/Release/VST3
+            build/SpectraTransmorphiq_artefacts/Release/AU
+            build/SpectraTransmorphiq_artefacts/Release/Standalone
+            prototype/plots

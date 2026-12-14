@@ -1,0 +1,410 @@
+#include "PluginProcessor.h"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdio>
+#include <numbers>
+
+using tmq::TransmorphiqProcessor;
+
+namespace
+{
+    struct JuceScope
+    {
+        juce::ScopedJuceInitialiser_GUI init;
+    };
+
+    constexpr double fs = 48000.0;
+    constexpr int blockSize = 512;
+
+    void setParam (TransmorphiqProcessor& p, const juce::String& id, float value)
+    {
+        auto* param = p.apvts.getParameter (id);
+        ASSERT_NE (param, nullptr) << id;
+        param->setValueNotifyingHost (param->convertTo0to1 (value));
+    }
+
+    float valueOf (TransmorphiqProcessor& p, const juce::String& id)
+    {
+        return p.apvts.getRawParameterValue (id)->load();
+    }
+
+    /** Feeds a sine (left = a, right = b times the sine) for 1 s and returns
+        the steady-state gain in dB of the output Mid and Side relative to the input. */
+    std::pair<double, double> measureMidSide (TransmorphiqProcessor& p, double freq, float leftAmp, float rightAmp)
+    {
+        p.prepareToPlay (fs, blockSize);
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+
+        double inM = 0, inS = 0, outM = 0, outS = 0;
+        const int total = static_cast<int> (fs);
+        for (int start = 0; start < total; start += blockSize)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const auto x = static_cast<float> (0.25 * std::sin (2.0 * std::numbers::pi * freq * (start + i) / fs));
+                buffer.setSample (0, i, leftAmp * x);
+                buffer.setSample (1, i, rightAmp * x);
+            }
+            juce::AudioBuffer<float> input (buffer);
+            p.processBlock (buffer, midi);
+
+            if (start < total / 2)
+                continue;
+            for (int i = 0; i < blockSize; ++i)
+            {
+                auto sq = [] (double v) { return v * v; };
+                inM  += sq (0.5 * (input.getSample (0, i) + input.getSample (1, i)));
+                inS  += sq (0.5 * (input.getSample (0, i) - input.getSample (1, i)));
+                outM += sq (0.5 * (buffer.getSample (0, i) + buffer.getSample (1, i)));
+                outS += sq (0.5 * (buffer.getSample (0, i) - buffer.getSample (1, i)));
+            }
+        }
+        auto db = [] (double o, double i) { return i > 0 ? 10.0 * std::log10 (o / i) : 0.0; };
+        return { db (outM, inM), db (outS, inS) };
+    }
+
+    /** Runs noise through and returns input and output, for sample-exact checks. */
+    std::pair<juce::AudioBuffer<float>, juce::AudioBuffer<float>> renderNoise (TransmorphiqProcessor& p, int blocks = 4)
+    {
+        p.prepareToPlay (fs, blockSize);
+        juce::Random rng (3);
+        juce::AudioBuffer<float> input (2, blockSize * blocks), output (2, blockSize * blocks);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < input.getNumSamples(); ++i)
+                input.setSample (ch, i, rng.nextFloat() * 2.0f - 1.0f);
+
+        juce::MidiBuffer midi;
+        for (int b = 0; b < blocks; ++b)
+        {
+            juce::AudioBuffer<float> block (2, blockSize);
+            for (int ch = 0; ch < 2; ++ch)
+                block.copyFrom (ch, 0, input, ch, b * blockSize, blockSize);
+            p.processBlock (block, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                output.copyFrom (ch, b * blockSize, block, ch, 0, blockSize);
+        }
+        return { std::move (input), std::move (output) };
+    }
+}
+
+class ProcessorTest : public ::testing::Test
+{
+protected:
+    JuceScope juce;
+    TransmorphiqProcessor processor;
+};
+
+// ---- Parameters ----
+
+TEST_F (ProcessorTest, HasTheFullParameterSet)
+{
+    for (int b = 0; b < tmq::numBands; ++b)
+        for (auto* suffix : { "on", "mode", "atk", "sus", "satk", "ssus", "speed", "drive", "char", "asym", "blend", "satmix", "trim" })
+            EXPECT_NE (processor.apvts.getParameter (tmq::bandParamId (b, suffix)), nullptr) << b << " " << suffix;
+
+    for (auto* id : { "in_gain", "xo1", "xo2", "xo3", "order", "link", "lookahead", "autogain",
+                      "drive_all", "mix", "out_gain", "width", "os", "bypass" })
+        EXPECT_NE (processor.apvts.getParameter (id), nullptr) << id;
+
+    EXPECT_EQ (processor.apvts.getParameter ("b1_drive")->getParameterID(), "b1_drive");
+    EXPECT_EQ (processor.getParameters().size(), 4 * 13 + 14);
+}
+
+TEST_F (ProcessorTest, DefaultsMatchThePlan)
+{
+    EXPECT_NEAR (valueOf (processor, "xo1"), 120.0f, 0.01f);
+    EXPECT_NEAR (valueOf (processor, "xo2"), 1000.0f, 0.01f);
+    EXPECT_NEAR (valueOf (processor, "xo3"), 6000.0f, 0.01f);
+    EXPECT_FLOAT_EQ (valueOf (processor, "order"), 0.0f);          // Transient > Saturation
+    EXPECT_FLOAT_EQ (valueOf (processor, "os"), 1.0f);             // 2x
+    EXPECT_FLOAT_EQ (valueOf (processor, "autogain"), 1.0f);
+    EXPECT_FLOAT_EQ (valueOf (processor, "link"), 1.0f);
+    for (int b = 0; b < tmq::numBands; ++b)
+    {
+        EXPECT_FLOAT_EQ (valueOf (processor, tmq::bandParamId (b, "char")), 0.0f);    // Tape
+        EXPECT_FLOAT_EQ (valueOf (processor, tmq::bandParamId (b, "satmix")), 100.0f);
+        EXPECT_FLOAT_EQ (valueOf (processor, tmq::bandParamId (b, "asym")), 0.0f);
+        EXPECT_FLOAT_EQ (valueOf (processor, tmq::bandParamId (b, "speed")), 1.0f);
+    }
+}
+
+TEST_F (ProcessorTest, DriveKnobsStartInTheirCleanRange)
+{
+    // The default is the middle of the travel, and 0 dB sits past it.
+    for (int b = 0; b < tmq::numBands; ++b)
+    {
+        const auto id = tmq::bandParamId (b, "drive");
+        auto* p = processor.apvts.getParameter (id);
+        EXPECT_FLOAT_EQ (valueOf (processor, id), -6.0f);
+        EXPECT_NEAR (p->convertFrom0to1 (0.5f), -6.0f, 0.02f);
+        EXPECT_GT (p->convertTo0to1 (0.0f), 0.55f);
+    }
+    auto* speed = processor.apvts.getParameter ("b1_speed");
+    EXPECT_NEAR (speed->convertFrom0to1 (0.5f), 1.0f, 0.01f);
+}
+
+TEST_F (ProcessorTest, OversamplingIsNotAutomatable)
+{
+    EXPECT_FALSE (processor.apvts.getParameter ("os")->isAutomatable());
+    EXPECT_TRUE (processor.apvts.getParameter ("b1_atk")->isAutomatable());
+}
+
+// ---- Signal frame ----
+
+TEST_F (ProcessorTest, BitTransparentAtDefaultsWithoutOversampling)
+{
+    setParam (processor, "os", 0.0f);
+    auto [input, output] = renderNoise (processor);
+    EXPECT_EQ (processor.getLatencySamples(), 0);
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < output.getNumSamples(); ++i)
+            ASSERT_NEAR (output.getSample (ch, i), input.getSample (ch, i), 1.0e-6f) << ch << " " << i;
+}
+
+TEST_F (ProcessorTest, OversamplingReportsItsLatencyAndStaysFlat)
+{
+    for (auto design : { 0, 1 })
+        for (auto os : { 1.0f, 2.0f })
+        {
+            TransmorphiqProcessor p;
+            p.setOversamplingFilter (design);
+            setParam (p, "os", os);
+            p.prepareToPlay (fs, blockSize);
+            const auto latency = p.getLatencySamples();
+            EXPECT_GT (latency, 0) << "design " << design << " os " << os;
+            std::printf ("design %d, %dx: latency %d samples\n", design, 1 << (int) os, latency);
+            for (double f : { 100.0, 1000.0, 10000.0, 18000.0 })
+                EXPECT_NEAR (measureMidSide (p, f, 1.0f, 0.5f).first, 0.0, 0.1) << design << " " << os << " " << f;
+        }
+}
+
+TEST_F (ProcessorTest, MixStaysTimeAlignedWithTheDryPath)
+{
+    // Half wet, half dry: out of time, the two would comb at high frequencies.
+    setParam (processor, "mix", 50.0f);
+    for (auto os : { 0.0f, 1.0f, 2.0f })
+    {
+        setParam (processor, "os", os);
+        for (double f : { 300.0, 5000.0, 15000.0 })
+            EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.25) << "os " << os << " f " << f;
+    }
+}
+
+TEST_F (ProcessorTest, MixAtZeroIsTheDelayedDryInput)
+{
+    setParam (processor, "mix", 0.0f);
+    setParam (processor, "in_gain", 12.0f);   // the dry path is taken before the input gain
+    auto [input, output] = renderNoise (processor);
+    const auto latency = processor.getLatencySamples();
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = blockSize; i + latency < output.getNumSamples(); ++i)
+            ASSERT_NEAR (output.getSample (ch, i + latency), input.getSample (ch, i), 1.0e-6f);
+}
+
+TEST_F (ProcessorTest, GainsAndWidth)
+{
+    setParam (processor, "os", 0.0f);
+    setParam (processor, "in_gain", 6.0f);
+    setParam (processor, "out_gain", -12.0f);
+    EXPECT_NEAR (measureMidSide (processor, 1000.0, 1.0f, 1.0f).first, -6.0, 0.05);
+
+    setParam (processor, "in_gain", 0.0f);
+    setParam (processor, "out_gain", 0.0f);
+    setParam (processor, "width", 0.0f);
+    EXPECT_LT (measureMidSide (processor, 1000.0, 1.0f, -1.0f).second, -60.0);   // pure Side is removed
+    EXPECT_NEAR (measureMidSide (processor, 1000.0, 1.0f, 1.0f).first, 0.0, 0.01);  // Mid untouched
+    setParam (processor, "width", 200.0f);
+    EXPECT_NEAR (measureMidSide (processor, 1000.0, 1.0f, -1.0f).second, 6.02, 0.05);
+}
+
+TEST_F (ProcessorTest, MonoWorks)
+{
+    juce::AudioProcessor::BusesLayout mono;
+    mono.inputBuses.add (juce::AudioChannelSet::mono());
+    mono.outputBuses.add (juce::AudioChannelSet::mono());
+    ASSERT_TRUE (processor.setBusesLayout (mono));
+    processor.prepareToPlay (fs, blockSize);
+    juce::AudioBuffer<float> buffer (1, blockSize);
+    juce::MidiBuffer midi;
+    for (int b = 0; b < 20; ++b)
+    {
+        for (int i = 0; i < blockSize; ++i)
+            buffer.setSample (0, i, 0.5f * (float) std::sin (0.05 * (b * blockSize + i)));
+        processor.processBlock (buffer, midi);
+    }
+    EXPECT_GT (buffer.getMagnitude (0, 0, blockSize), 0.4f);
+}
+
+// ---- State and presets ----
+
+TEST_F (ProcessorTest, StateRoundTrips)
+{
+    setParam (processor, "b4_atk", 42.0f);
+    setParam (processor, "b2_mode", 3.0f);
+    setParam (processor, "xo2", 1500.0f);
+    juce::MemoryBlock state;
+    processor.getStateInformation (state);
+
+    auto xml = juce::AudioProcessor::getXmlFromBinary (state.getData(), (int) state.getSize());
+    ASSERT_NE (xml, nullptr);
+    EXPECT_EQ (xml->getIntAttribute ("stateVersion"), 1);
+
+    TransmorphiqProcessor other;
+    other.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    EXPECT_NEAR (valueOf (other, "b4_atk"), 42.0f, 1e-3f);
+    EXPECT_NEAR (valueOf (other, "b2_mode"), 3.0f, 1e-4f);
+    EXPECT_NEAR (valueOf (other, "xo2"), 1500.0f, 0.5f);
+}
+
+TEST_F (ProcessorTest, InitPresetLoadsAndTracksEdits)
+{
+    auto& presets = processor.presets;
+    setParam (processor, "b1_atk", 50.0f);
+    for (const auto& p : presets.getPresets())
+        if (p.name == "Init")
+            presets.load (p);
+    EXPECT_EQ (presets.getCurrentName(), "Init");
+    EXPECT_FALSE (presets.isModified());
+    EXPECT_FLOAT_EQ (valueOf (processor, "b1_atk"), 0.0f);
+    setParam (processor, "b1_atk", 30.0f);
+    EXPECT_TRUE (presets.isModified());
+}
+
+TEST_F (ProcessorTest, UserPresetsLiveInTheirOwnFolder)
+{
+    const auto dir = tmq::PresetManager::getUserDirectory();
+    EXPECT_EQ (dir.getFileName(), "Presets");
+    EXPECT_EQ (dir.getParentDirectory().getFileName(), "SPECTRA TRANSMORPHIQ");
+}
+
+TEST_F (ProcessorTest, ABKeepsTwoSettings)
+{
+    auto& presets = processor.presets;
+    setParam (processor, "b2_sus", 20.0f);
+    presets.switchToSlot (1);                       // B starts as a copy of A
+    EXPECT_NEAR (valueOf (processor, "b2_sus"), 20.0f, 1e-3f);
+    setParam (processor, "b2_sus", -40.0f);
+    presets.switchToSlot (0);
+    EXPECT_NEAR (valueOf (processor, "b2_sus"), 20.0f, 1e-3f);
+    presets.switchToSlot (1);
+    EXPECT_NEAR (valueOf (processor, "b2_sus"), -40.0f, 1e-3f);
+
+    // Session settings are not part of a preset or an A/B slot.
+    setParam (processor, "os", 2.0f);
+    presets.switchToSlot (0);
+    EXPECT_NEAR (valueOf (processor, "os"), 2.0f, 1e-3f);
+}
+
+TEST_F (ProcessorTest, EditorOpensAndRenders)
+{
+    processor.prepareToPlay (fs, blockSize);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    ASSERT_NE (editor, nullptr);
+    auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+    EXPECT_GT (image.getWidth(), 0);
+
+    // Set SH_SNAPSHOT=/path/to/file.png to look at the result.
+    if (auto path = juce::SystemStats::getEnvironmentVariable ("SH_SNAPSHOT", {}); path.isNotEmpty())
+    {
+        juce::File file (path);
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+}
+
+// ---- Bypass ----
+
+namespace
+{
+    /** Renders a 110 Hz sine (plus a 2.5 kHz tone) through a non-neutral
+        setting, toggling bypass, and returns the worst click: the largest
+        second difference of the output, relative to the steady state. */
+    double worstBypassClick (TransmorphiqProcessor& p)
+    {
+        setParam (p, "out_gain", -3.0f);
+        setParam (p, "width", 140.0f);
+        setParam (p, "mix", 80.0f);
+        p.prepareToPlay (fs, blockSize);
+
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+        double prev[2] = { 0, 0 }, steady = 0, worst = 0;
+        const int blocks = static_cast<int> (4 * fs) / blockSize;
+        for (int b = 0; b < blocks; ++b)
+        {
+            if (b == blocks / 4) setParam (p, "bypass", 1.0f);
+            if (b == blocks / 2) setParam (p, "bypass", 0.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const auto t = (b * blockSize + i) / fs;
+                const auto x = 0.4 * std::sin (2.0 * std::numbers::pi * 110.0 * t) + 0.05 * std::sin (2.0 * std::numbers::pi * 2500.0 * t);
+                buffer.setSample (0, i, (float) x);
+                buffer.setSample (1, i, (float) (0.7 * x));
+            }
+            p.processBlock (buffer, midi);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double y = buffer.getSample (0, i);
+                const auto d2 = std::abs (y - 2.0 * prev[0] + prev[1]);
+                prev[1] = prev[0];
+                prev[0] = y;
+                if (b * blockSize + i < static_cast<int> (0.1 * fs))
+                    continue;
+                if (b < blocks / 4 || b >= blocks * 7 / 8)
+                    steady = std::max (steady, d2);
+                else
+                    worst = std::max (worst, d2);
+            }
+        }
+        return worst / steady;
+    }
+}
+
+TEST_F (ProcessorTest, BypassSwitchesWithoutClicks)
+{
+    for (const auto os : { 0.0f, 1.0f, 2.0f })
+    {
+        TransmorphiqProcessor p;
+        setParam (p, "os", os);
+        EXPECT_LT (worstBypassClick (p), 1.5) << "os " << os;
+    }
+}
+
+TEST_F (ProcessorTest, UnbypassStaysMutedWhileTheProcessingSettles)
+{
+    processor.prepareToPlay (fs, blockSize);
+    const auto latency = processor.getLatencySamples();
+    juce::AudioBuffer<float> buffer (2, 64);
+    juce::MidiBuffer midi;
+    auto feed = [&] (int start)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < 64; ++i)
+                buffer.setSample (ch, i, 0.3f + 0.1f * (float) std::sin (2.0 * std::numbers::pi * 440.0 * (start + i) / fs));  // never crosses zero
+        processor.processBlock (buffer, midi);
+    };
+    setParam (processor, "bypass", 1.0f);
+    for (int done = 0; done < static_cast<int> (0.2 * fs); done += 64)
+        feed (done);
+    setParam (processor, "bypass", 0.0f);
+    // The dry signal fades out in 5 ms, then nothing until the processing
+    // has run for the latency plus 30 ms.
+    int silentFrom = -1, soundFrom = -1;
+    for (int done = 0; done < static_cast<int> (0.1 * fs); done += 64)
+    {
+        feed (done);
+        for (int i = 0; i < 64; ++i)
+        {
+            const auto loud = std::abs (buffer.getSample (0, i)) > 1.0e-6f;
+            if (! loud && silentFrom < 0) silentFrom = done + i;
+            if (loud && silentFrom >= 0 && soundFrom < 0) soundFrom = done + i;
+        }
+    }
+    EXPECT_LE (silentFrom, static_cast<int> (0.0055 * fs));
+    EXPECT_GE (soundFrom, latency + static_cast<int> (0.030 * fs) - 1);
+    EXPECT_LE (soundFrom, latency + static_cast<int> (0.032 * fs));
+}
