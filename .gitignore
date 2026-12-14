@@ -1,0 +1,10 @@
+build/
+build-*/
+cmake-build-*/
+.DS_Store
+*.xcodeproj/
+.vscode/
+.idea/
+__pycache__/
+.venv/
+dist/
