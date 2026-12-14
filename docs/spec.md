@@ -26,8 +26,9 @@ page is the short engineering summary the code is built against.
    listening test decides.
 3. Crossover: three Linkwitz-Riley 24 dB/oct splits (TPT SVFs) in a chain,
    with 2nd-order allpasses on the lower bands so every band carries the same
-   phase. The neutral sum is an allpass (flat magnitude). Crossovers retune
-   every sample from smoothed targets and are kept in order.
+   phase. The neutral sum is an allpass (flat magnitude). Crossovers glide
+   to new settings in octaves (20 ms), retuning every sample, and stay in
+   order at least 1.26x (about 1/3 octave) apart.
 4. Per band, in the order set by `order` (default Transient → Saturation):
    - transient shaper on the band's channel (ST, M, S, or M|S with separate
      Mid and Side Attack/Sustain);
@@ -37,6 +38,10 @@ page is the short engineering summary the code is built against.
 5. Sum, DC block, downsample, decode M/S, width.
 6. Global Mix against the latency-matched dry path, output trim, bypass dip
    (BypassSwitch: fade out, mute while the processing settles, fade in).
+   The Mix's dry side passes the crossover's allpass (AP(xo1)·AP(xo2)·AP(xo3)),
+   so wet and dry blend in phase; without it, a 50% Mix would null at every
+   crossover, where the allpass is at −180°. The bypass dry side stays the
+   plain delayed input.
 
 Every parallel path (dry, per band) carries the same latency. Oversampling is
 not automatable; its latency (and lookahead's, when on) is reported.

@@ -65,29 +65,6 @@ namespace
         auto db = [] (double o, double i) { return i > 0 ? 10.0 * std::log10 (o / i) : 0.0; };
         return { db (outM, inM), db (outS, inS) };
     }
-
-    /** Runs noise through and returns input and output, for sample-exact checks. */
-    std::pair<juce::AudioBuffer<float>, juce::AudioBuffer<float>> renderNoise (TransmorphiqProcessor& p, int blocks = 4)
-    {
-        p.prepareToPlay (fs, blockSize);
-        juce::Random rng (3);
-        juce::AudioBuffer<float> input (2, blockSize * blocks), output (2, blockSize * blocks);
-        for (int ch = 0; ch < 2; ++ch)
-            for (int i = 0; i < input.getNumSamples(); ++i)
-                input.setSample (ch, i, rng.nextFloat() * 2.0f - 1.0f);
-
-        juce::MidiBuffer midi;
-        for (int b = 0; b < blocks; ++b)
-        {
-            juce::AudioBuffer<float> block (2, blockSize);
-            for (int ch = 0; ch < 2; ++ch)
-                block.copyFrom (ch, 0, input, ch, b * blockSize, blockSize);
-            p.processBlock (block, midi);
-            for (int ch = 0; ch < 2; ++ch)
-                output.copyFrom (ch, b * blockSize, block, ch, 0, blockSize);
-        }
-        return { std::move (input), std::move (output) };
-    }
 }
 
 class ProcessorTest : public ::testing::Test
@@ -154,14 +131,19 @@ TEST_F (ProcessorTest, OversamplingIsNotAutomatable)
 
 // ---- Signal frame ----
 
-TEST_F (ProcessorTest, BitTransparentAtDefaultsWithoutOversampling)
+TEST_F (ProcessorTest, NeutralIsFlatWithoutOversamplingOrLatency)
 {
+    // With every band neutral the crossover sums to an allpass: flat
+    // magnitude, a phase shift around the crossovers, no latency at 1x.
     setParam (processor, "os", 0.0f);
-    auto [input, output] = renderNoise (processor);
+    processor.prepareToPlay (fs, blockSize);
     EXPECT_EQ (processor.getLatencySamples(), 0);
-    for (int ch = 0; ch < 2; ++ch)
-        for (int i = 0; i < output.getNumSamples(); ++i)
-            ASSERT_NEAR (output.getSample (ch, i), input.getSample (ch, i), 1.0e-6f) << ch << " " << i;
+    for (double f : { 30.0, 120.0, 400.0, 1000.0, 3000.0, 6000.0, 12000.0, 20000.0 })
+    {
+        const auto [m, s] = measureMidSide (processor, f, 1.0f, 0.3f);
+        EXPECT_NEAR (m, 0.0, 0.01) << f;
+        EXPECT_NEAR (s, 0.0, 0.01) << f;
+    }
 }
 
 TEST_F (ProcessorTest, OversamplingReportsItsLatencyAndStaysFlat)
@@ -193,15 +175,60 @@ TEST_F (ProcessorTest, MixStaysTimeAlignedWithTheDryPath)
     }
 }
 
-TEST_F (ProcessorTest, MixAtZeroIsTheDelayedDryInput)
+TEST_F (ProcessorTest, MixAtZeroIsTheDryInput)
 {
+    // The dry path is taken before the input gain and the bands' processing.
     setParam (processor, "mix", 0.0f);
-    setParam (processor, "in_gain", 12.0f);   // the dry path is taken before the input gain
-    auto [input, output] = renderNoise (processor);
-    const auto latency = processor.getLatencySamples();
-    for (int ch = 0; ch < 2; ++ch)
-        for (int i = blockSize; i + latency < output.getNumSamples(); ++i)
-            ASSERT_NEAR (output.getSample (ch, i + latency), input.getSample (ch, i), 1.0e-6f);
+    setParam (processor, "in_gain", 12.0f);
+    setParam (processor, "b2_trim", -12.0f);
+    for (double f : { 100.0, 500.0, 5000.0 })
+        EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.05) << f;
+}
+
+TEST_F (ProcessorTest, MixBlendsInPhaseAtTheCrossovers)
+{
+    // Wet with a band trimmed, half and half with dry: at the crossover
+    // frequencies the two must not cancel. With dry out of phase (the
+    // crossover's allpass is -180 degrees at each crossover) this would null.
+    setParam (processor, "mix", 50.0f);
+    for (auto os : { 0.0f, 1.0f, 2.0f })
+    {
+        setParam (processor, "os", os);
+        for (double f : { 120.0, 1000.0, 6000.0 })
+            EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.25) << "os " << os << " f " << f;
+    }
+}
+
+TEST_F (ProcessorTest, BandTrimFollowsTheBandsMode)
+{
+    setParam (processor, "os", 0.0f);
+    setParam (processor, "b2_trim", -6.0f);   // Low Mid, 120 Hz..1 kHz
+    setParam (processor, "b2_mode", 1.0f);    // Mid only
+    const auto [m, s] = measureMidSide (processor, 350.0, 1.0f, 0.4f);
+    EXPECT_NEAR (m, -6.0, 0.3);
+    EXPECT_NEAR (s, 0.0, 0.3);
+
+    setParam (processor, "b2_mode", 2.0f);    // Side only
+    const auto [m2, s2] = measureMidSide (processor, 350.0, 1.0f, 0.4f);
+    EXPECT_NEAR (m2, 0.0, 0.3);
+    EXPECT_NEAR (s2, -6.0, 0.3);
+
+    setParam (processor, "b2_on", 0.0f);      // off: the trim no longer applies
+    EXPECT_NEAR (measureMidSide (processor, 350.0, 1.0f, 0.4f).second, 0.0, 0.05);
+}
+
+TEST_F (ProcessorTest, SoloPlaysOnlyTheBandsRegion)
+{
+    processor.setSoloBand (3);   // High, above 6 kHz
+    EXPECT_NEAR (measureMidSide (processor, 12000.0, 1.0f, 1.0f).first, 0.0, 0.5);
+    EXPECT_LT (measureMidSide (processor, 1000.0, 1.0f, 1.0f).first, -30.0);
+
+    // The crossover parameters reach the engine: move the top split to 2 kHz.
+    setParam (processor, "xo3", 2000.0f);
+    EXPECT_NEAR (measureMidSide (processor, 6000.0, 1.0f, 1.0f).first, 0.0, 0.5);
+
+    processor.setSoloBand (-1);
+    EXPECT_NEAR (measureMidSide (processor, 1000.0, 1.0f, 1.0f).first, 0.0, 0.05);
 }
 
 TEST_F (ProcessorTest, GainsAndWidth)
