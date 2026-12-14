@@ -26,6 +26,11 @@ namespace
         return range;
     }
 
+    /** -100..+100 %, continuous. No step size: snapping to one computes
+        -100 + n * step in float, which on some CPUs lands a hair off zero,
+        and these amounts must be exactly 0 at their default (neutral). */
+    NormalisableRange<float> bipolarRange() { return { -100.0f, 100.0f }; }
+
     AudioParameterFloatAttributes hz()
     {
         return AudioParameterFloatAttributes()
@@ -88,7 +93,7 @@ AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         group->addChild (std::make_unique<AudioParameterChoice> (id (ids::mode), name + " Mode", modeNames, 0));
 
         // -100..+100 %: 100 % is the full +-15 dB the shaper can apply.
-        const NormalisableRange<float> amount (-100.0f, 100.0f, 0.1f);
+        const auto amount = bipolarRange();
         group->addChild (std::make_unique<AudioParameterFloat> (id (ids::attack), name + " Attack", amount, 0.0f, bipolarPercent()));
         group->addChild (std::make_unique<AudioParameterFloat> (id (ids::sustain), name + " Sustain", amount, 0.0f, bipolarPercent()));
         group->addChild (std::make_unique<AudioParameterFloat> (id (ids::sideAttack), name + " Side Attack", amount, 0.0f, bipolarPercent()));
@@ -107,7 +112,7 @@ AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         // Biases whichever character is selected toward even (2nd, +) or odd
         // (3rd, -) harmonics; 0 leaves the character as it is.
         group->addChild (std::make_unique<AudioParameterFloat> (id (ids::asymmetry), name + " Asymmetry",
-            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f, bipolarPercent()));
+            bipolarRange(), 0.0f, bipolarPercent()));
         group->addChild (std::make_unique<AudioParameterChoice> (id (ids::blend), name + " Blend", blendNames, 0));
         group->addChild (std::make_unique<AudioParameterFloat> (id (ids::satMix), name + " Sat Mix",
             NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f, percent()));
