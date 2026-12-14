@@ -37,12 +37,19 @@ TransmorphiqProcessor::TransmorphiqProcessor()
     oversampling = raw (ids::oversampling);
     bypassParam  = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ids::bypass));
     crossoverParams = { raw (ids::crossover1), raw (ids::crossover2), raw (ids::crossover3) };
+    link         = raw (ids::link);
+    lookahead    = raw (ids::lookahead);
     for (int b = 0; b < numBands; ++b)
     {
         auto& p = bandParams[(size_t) b];
         p.on   = apvts.getRawParameterValue (bandParamId (b, ids::on));
         p.mode = apvts.getRawParameterValue (bandParamId (b, ids::mode));
         p.trim = apvts.getRawParameterValue (bandParamId (b, ids::trim));
+        p.attack = apvts.getRawParameterValue (bandParamId (b, ids::attack));
+        p.sustain = apvts.getRawParameterValue (bandParamId (b, ids::sustain));
+        p.sideAttack = apvts.getRawParameterValue (bandParamId (b, ids::sideAttack));
+        p.sideSustain = apvts.getRawParameterValue (bandParamId (b, ids::sideSustain));
+        p.speed = apvts.getRawParameterValue (bandParamId (b, ids::speed));
     }
 
     using OS = juce::dsp::Oversampling<float>;
@@ -89,9 +96,10 @@ void TransmorphiqProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
             os->reset();
             maxLatency = juce::jmax (maxLatency, (int) std::ceil (os->getLatencyInSamples()));
         }
-    dryDelay.prepare (maxLatency);
+    dryDelay.prepare (maxLatency + lookaheadLatency());
     oversampledPad.prepare (4);
     oversamplingIndex = -1;  // force updateLatency() to apply
+    lookaheadOn = false;
     suspended = false;
 
     updateFromParameters();
@@ -112,11 +120,29 @@ void TransmorphiqProcessor::updateLatency()
 {
     const auto index = juce::jlimit (0, 2, juce::roundToInt (oversampling->load()));
     const auto design = oversamplingFilter.load();
-    if (index == oversamplingIndex && design == activeFilter)
+    const auto lookaheadMs = static_cast<double> (lookahead->load());
+    const bool wantLookahead = lookaheadMs > 0.0;
+    const auto factor = 1 << index;
+    const auto engineRate = currentSampleRate * factor;
+
+    // Lookahead: while on, the band audio waits a fixed 5 ms (reported as
+    // latency) and the detectors read (5 ms - lookahead) earlier, so moving
+    // the lookahead time changes neither the latency nor the audio.
+    auto setEngineDelays = [&]
+    {
+        const auto audio = wantLookahead ? lookaheadLatency() * factor : 0;
+        engine.setDelays (audio, audio - juce::roundToInt (lookaheadMs * 0.001 * engineRate));
+    };
+
+    if (index == oversamplingIndex && design == activeFilter && wantLookahead == lookaheadOn)
+    {
+        setEngineDelays();
         return;
+    }
 
     oversamplingIndex = index;
     activeFilter = design;
+    lookaheadOn = wantLookahead;
     // The filters' latency can end in a fraction of a base-rate sample (4x
     // max quality: 59.5). That fraction is a whole number of oversampled
     // samples, so an integer delay at the oversampled rate pads it out
@@ -124,7 +150,6 @@ void TransmorphiqProcessor::updateLatency()
     int latency = 0, pad = 0;
     if (index > 0)
     {
-        const auto factor = 1 << index;
         const auto raw = static_cast<double> (oversampler().getLatencyInSamples());
         latency = static_cast<int> (std::ceil (raw - 1.0e-6));
         pad = juce::roundToInt ((latency - raw) * factor);
@@ -134,10 +159,18 @@ void TransmorphiqProcessor::updateLatency()
     oversampledPad.setDelay (pad);
     oversampledPad.reset();
     // The engine runs at the oversampled rate: its filters start over.
-    engine.prepare (currentSampleRate * (1 << index));
+    engine.prepare (engineRate, lookaheadLatency() * 4);
+    setEngineDelays();
+    if (lookaheadOn)
+        latency += lookaheadLatency();
     dryDelay.setDelay (latency);
     setLatencySamples (latency);
     bypassSwitch.setLatency (latency);
+}
+
+int TransmorphiqProcessor::lookaheadLatency() const noexcept
+{
+    return static_cast<int> (std::ceil (dsp::TransientShaper::maxLookaheadMs * 0.001 * currentSampleRate));
 }
 
 void TransmorphiqProcessor::reset()
@@ -157,12 +190,30 @@ void TransmorphiqProcessor::updateFromParameters() noexcept
     const auto xo = currentCrossovers();
     engine.setCrossovers (xo);
     drySmoother.setTarget (xo);
+    const bool linked = link->load() > 0.5f;
     for (int b = 0; b < numBands; ++b)
     {
         const auto& p = bandParams[(size_t) b];
-        engine.setBand (b, { p.on->load() > 0.5f,
-                             static_cast<dsp::BandEngine::Mode> (juce::jlimit (0, 3, juce::roundToInt (p.mode->load()))),
-                             static_cast<double> (p.trim->load()) });
+        const bool on = p.on->load() > 0.5f;
+        const auto mode = static_cast<dsp::BandEngine::Mode> (juce::jlimit (0, 3, juce::roundToInt (p.mode->load())));
+        engine.setBand (b, { on, mode, static_cast<double> (p.trim->load()) });
+
+        using T = dsp::TransientShaper;
+        T::Settings t;
+        if (on)
+        {
+            t.attack = p.attack->load() / 100.0;
+            t.sustain = p.sustain->load() / 100.0;
+            // Separate Side settings only in M/S split; otherwise Side follows Mid.
+            const bool split = mode == dsp::BandEngine::Mode::split;
+            t.sideAttack = split ? p.sideAttack->load() / 100.0 : t.attack;
+            t.sideSustain = split ? p.sideSustain->load() / 100.0 : t.sustain;
+        }
+        t.speed = p.speed->load();
+        t.link = linked;
+        t.channels = mode == dsp::BandEngine::Mode::mid ? T::Channels::mid
+                   : mode == dsp::BandEngine::Mode::side ? T::Channels::side : T::Channels::both;
+        engine.setShaper (b, t);
     }
     engine.setSolo (soloBand.load());
 
@@ -285,6 +336,10 @@ void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         storePeak (outputPeaks[0], outPeakL);
         storePeak (outputPeaks[1], stereo ? outPeakR : outPeakL);
     }
+
+    for (int b = 0; b < numBands; ++b)
+        for (int ch = 0; ch < 2; ++ch)
+            transientGainDb[(size_t) (b * 2 + ch)].store (static_cast<float> (engine.shaperGainDb (b, ch)), std::memory_order_relaxed);
 }
 
 void TransmorphiqProcessor::processWet (float* mid, float* side, int numSamples) noexcept

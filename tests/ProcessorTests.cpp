@@ -264,6 +264,83 @@ TEST_F (ProcessorTest, GainsAndWidth)
     EXPECT_NEAR (measureMidSide (processor, 1000.0, 1.0f, -1.0f).second, 6.02, 0.05);
 }
 
+TEST_F (ProcessorTest, LookaheadAddsAFixedLatency)
+{
+    setParam (processor, "os", 0.0f);
+    processor.prepareToPlay (fs, blockSize);
+    EXPECT_EQ (processor.getLatencySamples(), 0);
+
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+    buffer.clear();
+    for (auto ms : { 1.0f, 2.5f, 5.0f })
+    {
+        setParam (processor, "lookahead", ms);
+        processor.processBlock (buffer, midi);
+        EXPECT_EQ (processor.getLatencySamples(), 240) << ms;   // 5 ms at 48 kHz, whatever the time
+    }
+    setParam (processor, "lookahead", 0.0f);
+    processor.processBlock (buffer, midi);
+    EXPECT_EQ (processor.getLatencySamples(), 0);
+
+    // With oversampling it adds to the filters' latency.
+    setParam (processor, "os", 1.0f);
+    setParam (processor, "lookahead", 2.0f);
+    processor.prepareToPlay (fs, blockSize);
+    EXPECT_EQ (processor.getLatencySamples(), 49 + 240);
+}
+
+TEST_F (ProcessorTest, MixStaysAlignedWithLookahead)
+{
+    setParam (processor, "lookahead", 3.0f);
+    setParam (processor, "mix", 50.0f);
+    for (auto os : { 0.0f, 2.0f })
+    {
+        setParam (processor, "os", os);
+        for (double f : { 300.0, 5000.0, 15000.0 })
+            EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.25) << "os " << os << " f " << f;
+    }
+}
+
+TEST_F (ProcessorTest, AttackLiftsHitsAndShowsOnTheMeters)
+{
+    setParam (processor, "os", 0.0f);
+    for (int b = 0; b < tmq::numBands; ++b)
+        setParam (processor, tmq::bandParamId (b, "atk"), 100.0f);
+    processor.prepareToPlay (fs, blockSize);
+
+    // A burst of noise after silence, the same on both sides.
+    juce::Random rng (5);
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+    buffer.clear();
+    processor.processBlock (buffer, midi);
+    for (int i = 0; i < blockSize; ++i)
+    {
+        const auto x = (i >= 64 ? 0.3f : 0.0f) * (rng.nextFloat() * 2.0f - 1.0f);
+        buffer.setSample (0, i, x);
+        buffer.setSample (1, i, x);
+    }
+    juce::AudioBuffer<float> input (buffer);
+    processor.processBlock (buffer, midi);
+    const auto lift = juce::Decibels::gainToDecibels (buffer.getRMSLevel (0, 64, 240) / input.getRMSLevel (0, 64, 240));
+    EXPECT_GT (lift, 6.0f);
+    for (int b = 0; b < tmq::numBands; ++b)
+    {
+        EXPECT_GT (processor.getTransientGainDb (b, 0), 0.0f) << b;
+        EXPECT_GT (processor.getTransientGainDb (b, 1), 0.0f) << b;   // linked: the Side moves with the Mid
+    }
+}
+
+TEST_F (ProcessorTest, SideAmountsApplyOnlyInSplitMode)
+{
+    setParam (processor, "os", 0.0f);
+    setParam (processor, "b3_satk", 100.0f);
+    // Stereo: the Side follows the (zero) Mid amounts, so nothing moves.
+    setParam (processor, "b3_mode", 0.0f);
+    EXPECT_NEAR (measureMidSide (processor, 2500.0, 1.0f, 0.5f).second, 0.0, 0.01);
+}
+
 TEST_F (ProcessorTest, MonoWorks)
 {
     juce::AudioProcessor::BusesLayout mono;

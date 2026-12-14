@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SPECTRA_TRANSMORPHIQ VERSION 0.0.3 LANGUAGES C CXX)
+project(SPECTRA_TRANSMORPHIQ VERSION 0.0.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ option(SH_COPY_PLUGIN "Copy the built plugin into the user plug-in folders" OFF)
 # DSP core: plain C++, no JUCE, unit tested on its own. Header only until the
 # crossover, transient shaper and saturator arrive.
 # ---------------------------------------------------------------------------
-add_library(tm_dsp INTERFACE)   # Crossover.h, BandEngine.h, BypassSwitch.h, LatencyDelay.h
+add_library(tm_dsp INTERFACE)   # Crossover, BandEngine, TransientShaper, BypassSwitch, LatencyDelay (headers)
 target_include_directories(tm_dsp INTERFACE source)
 
 set(TM_WARNINGS -Wall -Wextra -Wpedantic -Wshadow)
@@ -110,7 +110,8 @@ if(SH_BUILD_TESTS)
     add_executable(tm_dsp_tests
         tests/BypassSwitchTests.cpp
         tests/LatencyDelayTests.cpp
-        tests/CrossoverTests.cpp)
+        tests/CrossoverTests.cpp
+        tests/TransientShaperTests.cpp)
     target_link_libraries(tm_dsp_tests PRIVATE tm_dsp GTest::gtest_main)
     target_compile_options(tm_dsp_tests PRIVATE ${TM_WARNINGS})
     include(GoogleTest)

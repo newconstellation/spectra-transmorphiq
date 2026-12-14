@@ -15,8 +15,8 @@ namespace tmq
 /** SPECTRA | TRANSMORPHIQ.
 
     Input gain, Mid/Side, one oversampling stage around the band engine
-    (crossover, per-band routing and trim; the transient shaper and the
-    saturator join it in the next milestones), width, global Mix against a
+    (crossover, per-band routing, transient shaper and trim; the saturator
+    joins it next), width, global Mix against a
     latency- and phase-matched dry path, output trim, bypass dip.
 */
 class TransmorphiqProcessor final : public juce::AudioProcessor
@@ -59,6 +59,13 @@ public:
     float takeInputPeak (int channel) noexcept  { return inputPeaks[static_cast<size_t> (channel & 1)].exchange (0.0f); }
     float takeOutputPeak (int channel) noexcept { return outputPeaks[static_cast<size_t> (channel & 1)].exchange (0.0f); }
 
+    /** Each band's current transient gain change in dB (channel 0 = Mid,
+        1 = Side), for the gain-change meters and the display's trace. */
+    float getTransientGainDb (int band, int channel) const noexcept
+    {
+        return transientGainDb[static_cast<size_t> (band * 2 + (channel & 1))].load (std::memory_order_relaxed);
+    }
+
     /** Solo one band (0..3) to hear only its region, or -1 for none. A
         monitoring aid: not a parameter, not saved, not automatable. */
     void setSoloBand (int band) noexcept { soloBand.store (band); }
@@ -77,6 +84,7 @@ private:
     void updateFromParameters() noexcept;
     dsp::CrossoverFrequencies currentCrossovers() const noexcept;
     void updateLatency();
+    int lookaheadLatency() const noexcept;   // base-rate samples while lookahead is on
     void processWet (float* mid, float* side, int numSamples) noexcept;
     void processBypassed (juce::AudioBuffer<float>&, int numChannels) noexcept;
     void resetProcessingPath() noexcept;
@@ -87,7 +95,19 @@ private:
     std::atomic<float>* mix = nullptr;
     std::atomic<float>* oversampling = nullptr;
     std::array<std::atomic<float>*, 3> crossoverParams {};
-    struct BandParams { std::atomic<float>* on = nullptr; std::atomic<float>* mode = nullptr; std::atomic<float>* trim = nullptr; };
+    std::atomic<float>* link = nullptr;
+    std::atomic<float>* lookahead = nullptr;
+    struct BandParams
+    {
+        std::atomic<float>* on = nullptr;
+        std::atomic<float>* mode = nullptr;
+        std::atomic<float>* trim = nullptr;
+        std::atomic<float>* attack = nullptr;
+        std::atomic<float>* sustain = nullptr;
+        std::atomic<float>* sideAttack = nullptr;
+        std::atomic<float>* sideSustain = nullptr;
+        std::atomic<float>* speed = nullptr;
+    };
     std::array<BandParams, numBands> bandParams {};
     juce::AudioParameterBool* bypassParam = nullptr;
 
@@ -102,6 +122,7 @@ private:
     std::array<OversamplerSet, 2> oversamplers;
     int oversamplingIndex = 0;  // 0 = 1x, 1 = 2x, 2 = 4x
     int activeFilter = 0;       // the design in use (audio thread)
+    bool lookaheadOn = false;
     std::atomic<int> oversamplingFilter { 0 };   // the design asked for (any thread)
     juce::dsp::Oversampling<float>& oversampler() noexcept { return *oversamplers[(size_t) activeFilter][(size_t) oversamplingIndex - 1]; }
 
@@ -119,6 +140,7 @@ private:
     bool suspended = false;
 
     std::array<std::atomic<float>, 2> inputPeaks {}, outputPeaks {};
+    std::array<std::atomic<float>, numBands * 2> transientGainDb {};
     std::atomic<int> soloBand { -1 };
     double currentSampleRate = 48000.0;
 

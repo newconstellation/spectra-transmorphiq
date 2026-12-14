@@ -48,24 +48,41 @@ not automatable; its latency (and lookahead's, when on) is reported.
 
 ## Transient shaper
 
-Two peak followers on the rectified band signal (optionally linked across
-L/R or M/S):
+Three peak followers on the rectified band signal (linked across Mid and
+Side by default; Mid-only and Side-only bands detect on their own channel):
 
-| Follower | Attack | Release |
-|---|---|---|
-| fast | 0.1 ms | 10 ms |
-| slow | 20 ms | 100 ms |
+| Follower | Attack | Release | Finds |
+|---|---|---|---|
+| fast | 0.1 ms | 10 ms | the level now |
+| slow | 20 ms | 100 ms | onsets (it lags rises) |
+| long | 0.1 ms | 500 ms | tails (it lags falls) |
 
-`d = fast_dB − slow_dB`. Attack gain = `atk × max(0, d)`, Sustain gain =
-`sus × max(0, −d)`, each clamped to ±15 dB, summed, smoothed (0.5 ms) and
-applied as a VCA. Because it works on a dB difference, the gain curve does not
-depend on input level (prototype: identical within 0.001 dB over ±20 dB).
-Speed scales all four time constants ×0.5 to ×2. Optional lookahead 0 to 5 ms.
+Attack gain = `atk × max(0, fast_dB − slow_dB)`, Sustain gain =
+`sus × max(0, long_dB − fast_dB)`, each clamped to ±15 dB, summed, smoothed
+(0.5 ms) and applied as a VCA. Because it works on dB differences, the gain
+curve does not depend on input level (identical within 0.05 dB over ±20 dB).
+Speed scales every time constant ×0.5 to ×2.
 
-Seen in the prototype: on a kick the fast follower's 10 ms release ripples
-with the 50 Hz body, so the sustain gain wobbles about ±1 dB on the low band.
-The C++ will either default the low band to a slower Speed or smooth the
-follower; decide in the Transient shaper PR with a test for it.
+Why a third follower: a follower only sees a tail as falling if the tail
+decays faster than the follower releases. A kick's body (about 180 ms)
+outlasts the slow follower's 100 ms, so against it Sustain +100% moved the
+kick's tail only about 2 dB. Against the 500 ms follower it is about 12 dB
+at 250 ms.
+
+Peak window: the followers read the rectified signal's maximum over the
+last half period of the band's lowest frequency (30 Hz for the low band,
+the crossover below it for the others). Without it the fast follower
+rippled with each half cycle of a 50 Hz body, and the gain wobbled by
+several dB; with it a steady 50 Hz tone holds the gain within 0.001 dB.
+Rises still reach the followers at once.
+
+Lookahead (0 to 5 ms): while it is on, every band's audio waits a fixed
+5 ms, reported as latency, and the detectors read (5 ms − lookahead)
+earlier. Moving the lookahead time changes neither the latency nor the
+audio path. Off, it adds nothing.
+
+In M|S split, `satk`/`ssus` drive the Side; in the other modes the Side
+follows the Mid amounts. Per-band gain is exposed for the gain-change meters.
 
 ## Saturation
 

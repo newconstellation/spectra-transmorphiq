@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Crossover.h"
+#include "TransientShaper.h"
 
 #include <array>
 #include <cmath>
@@ -12,10 +13,10 @@ namespace tmq::dsp
     (oversampled) rate: crossover, then per band the processing for the
     band's part of the image, then the sum.
 
-    So far each band carries its routing (Stereo, Mid, Side, M/S split) and
-    its trim; the transient shaper and the saturator slot in per band in the
-    next milestones. With every band neutral the output is the crossover's
-    allpass sum: flat magnitude.
+    Per band: routing (Stereo, Mid, Side, M/S split), the transient shaper
+    on the band's part of the image, and the band's trim. The saturator slots
+    in next. With every band neutral the output is the crossover's allpass
+    sum: flat magnitude.
 
     Plain C++, no allocation; run on the audio thread. */
 class BandEngine
@@ -35,9 +36,15 @@ public:
 
     static constexpr double gainSmoothingSeconds = 0.02;
 
-    void prepare (double processingRate) noexcept
+    /** Lowest frequency the bottom band's detector holds for (Hz). */
+    static constexpr double lowestBandHz = 30.0;
+
+    /** maxDelaySamples: room for the lookahead, at the processing rate. */
+    void prepare (double processingRate, int maxDelaySamples = 0)
     {
         rate = processingRate > 0.0 ? processingRate : 48000.0;
+        for (int b = 0; b < numBands; ++b)
+            shapers[(size_t) b].prepare (rate, lowestFrequency (b), maxDelaySamples);
         gainCoefficient = std::exp (-1.0 / (gainSmoothingSeconds * rate));
         smoother.prepare (rate, crossovers);
         smoother.snap();
@@ -51,13 +58,29 @@ public:
     {
         for (auto& x : splitters)
             x.reset();
+        for (auto& t : shapers)
+            t.reset();
     }
 
     void setCrossovers (const CrossoverFrequencies& f) noexcept
     {
         crossovers = f;
         smoother.setTarget (f);
+        for (int b = 0; b < numBands; ++b)
+            shapers[(size_t) b].setLowestFrequency (lowestFrequency (b));
     }
+
+    void setShaper (int band, const TransientShaper::Settings& s) noexcept { shapers[(size_t) band].setSettings (s); }
+
+    /** Lookahead: every band's audio is delayed the same, the detectors less. */
+    void setDelays (int audioSamples, int detectorSamples) noexcept
+    {
+        for (auto& t : shapers)
+            t.setDelays (audioSamples, detectorSamples);
+    }
+
+    /** Current transient gain of a band (channel 0 = Mid, 1 = Side), in dB. */
+    double shaperGainDb (int band, int channel) const noexcept { return shapers[(size_t) band].getGainDb (channel); }
 
     /** Jumps to the targets (on prepare, or when the processing restarts). */
     void snapToTargets() noexcept
@@ -90,19 +113,21 @@ public:
             stepGains();
 
             splitters[0].process (mid[i], coefficients, bm);
-            double m = 0.0;
-            for (size_t b = 0; b < numBands; ++b)
-                m += gains[b][0] * bm[b];
-            mid[i] = static_cast<float> (m);
-
             if (side != nullptr)
-            {
                 splitters[1].process (side[i], coefficients, bs);
-                double s = 0.0;
-                for (size_t b = 0; b < numBands; ++b)
-                    s += gains[b][1] * bs[b];
-                side[i] = static_cast<float> (s);
+
+            double m = 0.0, s = 0.0;
+            for (size_t b = 0; b < numBands; ++b)
+            {
+                auto bandMid = static_cast<float> (bm[b]);
+                auto bandSide = side != nullptr ? static_cast<float> (bs[b]) : 0.0f;
+                shapers[b].process (bandMid, bandSide);
+                m += gains[b][0] * bandMid;
+                s += gains[b][1] * bandSide;
             }
+            mid[i] = static_cast<float> (m);
+            if (side != nullptr)
+                side[i] = static_cast<float> (s);
         }
     }
 
@@ -113,6 +138,11 @@ public:
     double bandGain (int band, int channel) const noexcept { return gains[(size_t) band][(size_t) channel]; }
 
 private:
+    double lowestFrequency (int band) const noexcept
+    {
+        return band == 0 ? lowestBandHz : crossovers.hz[(size_t) band - 1];
+    }
+
     static bool appliesTo (Mode mode, int channel) noexcept
     {
         return mode == Mode::stereo || mode == Mode::split || (mode == Mode::mid) == (channel == 0);
@@ -153,6 +183,7 @@ private:
     CrossoverSmoother smoother;
     std::array<SvfCoefficients, 3> coefficients {};
     std::array<Crossover4, 2> splitters;
+    std::array<TransientShaper, numBands> shapers;
     std::array<BandSettings, numBands> settings {};
     std::array<std::array<double, 2>, numBands> gains {}, targets {};
     int solo = -1;
