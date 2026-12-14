@@ -7,9 +7,9 @@ C++ is written (see docs/spec.md):
 1. Crossover. Four bands from three Linkwitz-Riley 4th-order splits built
    from TPT state-variable filters, with allpass compensation on the lower
    bands so the neutral sum is an allpass (flat magnitude).
-2. Transient shaper. Level-independent differential envelope: a fast and a
-   slow peak follower; Attack acts on (fast - slow) in dB, Sustain on
-   (slow - fast) in dB.
+2. Transient shaper. Level-independent differential envelope: Attack acts
+   on (fast - slow) in dB, Sustain on (long - fast) in dB, with a peak window so
+   low tones do not ripple. Mirrors source/dsp/TransientShaper.h.
 3. Saturation. THD versus Drive for the four characters (Tape, Tube, Iron
    from SPECTRA | HARMONIQ's AnalogSaturator, plus the new Clip) on a
    -12 dBFS sine, with the Drive knob's skewed travel marked.
@@ -210,27 +210,43 @@ def coeff(ms: float, fs: float = FS) -> float:
     return math.exp(-1.0 / (ms * 0.001 * fs))
 
 
-def transient_gain_db(x: np.ndarray, attack: float, sustain: float, speed: float = 1.0) -> np.ndarray:
-    """Per-sample gain in dB. attack, sustain in -1..+1 (-100..+100 %).
+def transient_gain_db(x: np.ndarray, attack: float, sustain: float, speed: float = 1.0,
+                      lowest_hz: float = 30.0) -> np.ndarray:
+    """Per-sample gain in dB, as source/dsp/TransientShaper.h. attack,
+    sustain in -1..+1 (-100..+100 %).
 
-    Fast follower: attack 0.1 ms, release 10 ms. Slow follower: attack 20 ms,
-    release 100 ms. Speed scales all four (x0.5 faster .. x2 slower).
+    fast: attack 0.1 ms, release 10 ms   (the level now)
+    slow: attack 20 ms,  release 100 ms  (lags rises: finds onsets)
+    long: attack 0.1 ms, release 500 ms  (lags falls: finds tails)
     Attack gain  = attack  * max(0, fast_dB - slow_dB)
-    Sustain gain = sustain * max(0, slow_dB - fast_dB)
-    Both clamped to +-15 dB, summed, then smoothed (0.5 ms)."""
-    fa, fr = coeff(0.1 * speed), coeff(10.0 * speed)
-    sa, sr = coeff(20.0 * speed), coeff(100.0 * speed)
+    Sustain gain = sustain * max(0, long_dB - fast_dB)
+    Each clamped to +-15 dB, summed, smoothed (0.5 ms). Speed scales every
+    time constant. The followers read the rectified signal's maximum over
+    the last half period of the band's lowest frequency, so low tones do not
+    ripple and rises still arrive at once."""
+    k = speed
+    fa, fr = coeff(0.1 * k), coeff(10.0 * k)
+    sa, sr = coeff(20.0 * k), coeff(100.0 * k)
+    la, lr = coeff(0.1 * k), coeff(500.0 * k)
+    window = max(1, int(round(0.5 * FS / max(lowest_hz, 10.0))))
+    rect = np.abs(x)
+    # Sliding maximum over the last `window` samples.
+    padded = np.concatenate([np.zeros(window - 1), rect])
+    peaks = np.lib.stride_tricks.sliding_window_view(padded, window).max(axis=1)
     sm = coeff(0.5)
-    fast = slow = 0.0
+    env = [0.0, 0.0, 0.0]
+    coeffs = [(fa, fr), (sa, sr), (la, lr)]
     g = 0.0
     out = np.zeros_like(x)
     floor = 1e-6   # -120 dBFS
-    for i, v in enumerate(np.abs(x)):
-        fast = v + (fa if v > fast else fr) * (fast - v)
-        slow = v + (sa if v > slow else sr) * (slow - v)
-        d = 20.0 * math.log10(fast + floor) - 20.0 * math.log10(slow + floor)
-        target = (min(MAX_DB, max(-MAX_DB, attack * max(0.0, d) * 1.0))
-                  + min(MAX_DB, max(-MAX_DB, sustain * max(0.0, -d))))
+    for i, v in enumerate(peaks):
+        for j, (a, r) in enumerate(coeffs):
+            env[j] = v + (a if v > env[j] else r) * (env[j] - v)
+        fast_db = 20.0 * math.log10(env[0] + floor)
+        onset = fast_db - 20.0 * math.log10(env[1] + floor)
+        tail = 20.0 * math.log10(env[2] + floor) - fast_db
+        target = (min(MAX_DB, max(-MAX_DB, attack * max(0.0, onset)))
+                  + min(MAX_DB, max(-MAX_DB, sustain * max(0.0, tail))))
         g = target + sm * (g - target)
         out[i] = g
     return out
