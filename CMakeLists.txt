@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SPECTRA_TRANSMORPHIQ VERSION 0.0.5 LANGUAGES C CXX)
+project(SPECTRA_TRANSMORPHIQ VERSION 0.0.6 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -131,5 +131,9 @@ if(SH_BUILD_TESTS)
         target_link_libraries(tm_plugin_tests PRIVATE SpectraTransmorphiq tm_dsp juce::juce_audio_utils juce::juce_dsp GTest::gtest_main)
         target_include_directories(tm_plugin_tests PRIVATE source)
         gtest_discover_tests(tm_plugin_tests DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST)
+
+        # CPU benchmark and render-for-comparison tool (not run by ctest).
+        add_executable(tm_bench tests/ProcessorBench.cpp)
+        target_link_libraries(tm_bench PRIVATE SpectraTransmorphiq tm_dsp juce::juce_audio_utils juce::juce_dsp)
     endif()
 endif()

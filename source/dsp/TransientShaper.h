@@ -149,27 +149,39 @@ public:
             detectSide = side;
         }
 
+        // The followers always run (cheap), so turning an amount up starts
+        // from the programme's real envelope. The dB conversions and gains
+        // only run while something can change the signal.
         const auto am = std::abs (static_cast<double> (detectMid)), as = std::abs (static_cast<double> (detectSide));
-        Difference dMid, dSide;
+        const Detector* midDetector = &detectors[0];
+        const Detector* sideDetector = &detectors[0];
         switch (settings.channels)
         {
-            case Channels::mid:  dMid = dSide = detectors[0].next (am, *this); break;
-            case Channels::side: dMid = dSide = detectors[1].next (as, *this); break;
+            case Channels::mid:  detectors[0].update (am, *this); break;
+            case Channels::side: detectors[1].update (as, *this); midDetector = sideDetector = &detectors[1]; break;
             case Channels::both:
                 if (settings.link)
                 {
-                    dMid = dSide = detectors[0].next (std::max (am, as), *this);
+                    detectors[0].update (std::max (am, as), *this);
                 }
                 else
                 {
-                    dMid = detectors[0].next (am, *this);
-                    dSide = detectors[1].next (as, *this);
+                    detectors[0].update (am, *this);
+                    detectors[1].update (as, *this);
+                    sideDetector = &detectors[1];
                 }
                 break;
         }
 
+        if (isNeutral())
+            return;
+
         const bool midOn = settings.channels != Channels::side;
         const bool sideOn = settings.channels != Channels::mid;
+        const bool needOnset = ! (isZero (settings.attack) && isZero (settings.sideAttack));
+        const bool needTail = ! (isZero (settings.sustain) && isZero (settings.sideSustain));
+        const auto dMid = midDetector->difference (needOnset, needTail);
+        const auto dSide = sideDetector == midDetector ? dMid : sideDetector->difference (needOnset, needTail);
         const auto targetMid = midOn ? target (dMid, settings.attack, settings.sustain) : 0.0;
         const auto targetSide = sideOn ? target (dSide, settings.sideAttack, settings.sideSustain) : 0.0;
         mid = static_cast<float> (mid * smoothAndGain (0, targetMid));
@@ -200,17 +212,18 @@ private:
         {
             const auto cap = values.size();
             window = std::clamp (window, 1, static_cast<int> (cap) - 1);
+            auto wrap = [cap] (size_t i) { return i >= cap ? i - cap : i; };   // i < 2 cap
             // Drop smaller values from the back: they can never be the maximum again.
-            while (count > 0 && values[(head + count - 1) % cap] <= v)
+            while (count > 0 && values[wrap (head + count - 1)] <= v)
                 --count;
-            const auto back = (head + count) % cap;
+            const auto back = wrap (head + count);
             values[back] = v;
             stamps[back] = now;
             ++count;
             // Drop what has left the window from the front.
             while (stamps[head] <= now - window)
             {
-                head = (head + 1) % cap;
+                head = wrap (head + 1);
                 --count;
             }
             ++now;
@@ -235,16 +248,26 @@ private:
             window.reset();
         }
 
-        Difference next (double level, const TransientShaper& s) noexcept
+        void update (double level, const TransientShaper& s) noexcept
         {
             const auto peak = window.push (level, s.windowSamples);
             fast = follow (fast, peak, s.fastAttack, s.fastRelease);
             slow = follow (slow, peak, s.slowAttack, s.slowRelease);
             longer = follow (longer, peak, s.longAttack, s.longRelease);
+        }
+
+        /** In dB; only the parts asked for (one log each). */
+        Difference difference (bool onset, bool tail) const noexcept
+        {
             // -120 dBFS floor: silence reads as "no change", never as a transient.
-            constexpr double floor = 1.0e-6;
-            const auto fastDb = std::log10 (fast + floor);
-            return { 20.0 * (fastDb - std::log10 (slow + floor)), 20.0 * (std::log10 (longer + floor) - fastDb) };
+            constexpr double floor = 1.0e-6, toDb = 20.0 / 2.302585092994046;
+            const auto f = fast + floor;
+            Difference d;
+            if (onset)
+                d.onset = toDb * std::log (f / (slow + floor));
+            if (tail)
+                d.tail = toDb * std::log ((longer + floor) / f);
+            return d;
         }
 
         static double follow (double state, double level, double attack, double release) noexcept
@@ -264,7 +287,8 @@ private:
         auto& g = gainDb[(size_t) channel];
         g = std::abs (target - g) < 1.0e-9 ? target : target + smoothing * (g - target);
         // Exactly 1 at 0 dB, so a neutral band is bit transparent.
-        return isZero (g) ? 1.0 : std::pow (10.0, g / 20.0);
+        constexpr double fromDb = 2.302585092994046 / 20.0;
+        return isZero (g) ? 1.0 : std::exp (g * fromDb);
     }
 
     double coefficient (double ms) const noexcept { return std::exp (-1.0 / (ms * 0.001 * rate)); }

@@ -271,3 +271,34 @@ TEST (BandEngine, SoloPlaysOnlyThatBand)
     engine.snapToTargets();
     EXPECT_NEAR (midSideGainDb (engine, 200.0).first, 0.0, 0.01);
 }
+
+TEST (Crossover4Pair, MatchesTwoSingleChannelCrossovers)
+{
+    // The SIMD-friendly pair must give, lane by lane, what Crossover4 gives,
+    // also while the crossovers move (to rounding: a compiler may fuse
+    // multiply-adds differently in the two).
+    tmq::dsp::Crossover4 a, b;
+    tmq::dsp::Crossover4Pair pair;
+    tmq::dsp::CrossoverSmoother smoother;
+    smoother.prepare (96000.0, tmq::dsp::CrossoverFrequencies {});
+    std::array<tmq::dsp::SvfCoefficients, 3> c {};
+    unsigned seed = 1;
+    auto noise = [&seed] { seed = seed * 1664525u + 1013904223u; return static_cast<double> (seed >> 8) / 8388608.0 - 1.0; };
+    for (int i = 0; i < 20000; ++i)
+    {
+        if (i == 5000)
+            smoother.setTarget (tmq::dsp::CrossoverFrequencies::ordered (300.0, 2000.0, 9000.0));
+        smoother.next (c);
+        const auto x0 = noise(), x1 = noise();
+        tmq::dsp::Crossover4::Bands o0, o1;
+        tmq::dsp::Crossover4Pair::Bands op;
+        a.process (x0, c, o0);
+        b.process (x1, c, o1);
+        pair.process ({ x0, x1 }, c, op);
+        for (size_t band = 0; band < 4; ++band)
+        {
+            ASSERT_NEAR (op[band][0], o0[band], 1.0e-12) << i << " band " << band;
+            ASSERT_NEAR (op[band][1], o1[band], 1.0e-12) << i << " band " << band;
+        }
+    }
+}

@@ -41,6 +41,9 @@ namespace
 
     constexpr double maxEnvelope = 1.5;       // caps the level-dependent layers
 
+    /** Bitwise-equal doubles (a cache key, not a tolerance test). */
+    bool exactly (double a, double b) noexcept { return ! (a < b) && ! (b < a); }
+
     double coefficient (double seconds, double rate) noexcept { return std::exp (-1.0 / (seconds * rate)); }
 
     double follow (double state, double level, double up, double down) noexcept
@@ -254,11 +257,22 @@ double AnalogSaturator::antialiased (double x, Character character, double bias,
 
     if (std::abs (dx) < 1.0e-5)
     {
+        cachedValid = false;
         const auto m = 0.5 * (x + x1);
         return clean + (curve (base, k * m + b) - fb) * norm - m;
     }
 
-    const auto difference = (integral (base, k * x + b) - integral (base, k * x1 + b)) / k - fb * dx;
+    // F at the previous input was computed one sample ago; reuse it when the
+    // curve (character, bias, drive into it) has not moved since.
+    const auto now = integral (base, k * x + b);
+    const bool same = cachedValid && cachedBase == static_cast<int> (base) && exactly (cachedBias, b) && exactly (cachedGain, k);
+    const auto before = same ? cachedIntegral : integral (base, k * x1 + b);
+    cachedIntegral = now;
+    cachedBase = static_cast<int> (base);
+    cachedBias = b;
+    cachedGain = k;
+    cachedValid = true;
+    const auto difference = (now - before) / k - fb * dx;
     return clean + difference * norm / dx - 0.5 * (x + x1);
 }
 
@@ -278,6 +292,7 @@ void AnalogSaturator::prepare (double processingRate) noexcept
 void AnalogSaturator::reset() noexcept
 {
     env = slowEnv = play = previousInput = 0.0;
+    cachedValid = false;
     cleanDelay.reset();
     hfSplit.reset();
     fluxPre.reset();
