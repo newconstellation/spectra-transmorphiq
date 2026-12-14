@@ -1,0 +1,165 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+
+namespace tmq::dsp
+{
+
+/** One channel of program-dependent saturation, ported from SPECTRA |
+    HARMONIQ (AnalogSaturator, v0.2.2) with the TRANSMORPHIQ curves from
+    docs/spec.md: added distortion grows with level squared or faster, so
+    quiet material stays clean.
+
+    Tape  x / (1 + |x|^2.5)^0.4, with hysteresis (a play operator whose loop
+          widens with level) and high-frequency self-erasure. Odd harmonics.
+    Tube  tanh with a bias that follows the envelope (0.05 + 0.35 e^2), so
+          the 2nd harmonic grows faster than level, plus supply sag ("bloom").
+    Iron  tanh, with the lows pre-emphasised before the curve and exactly
+          de-emphasised after (core flux follows the integral of the
+          voltage: lows saturate first), and a narrow hysteresis loop.
+    Clip  linear below a knee at 0.5 (-6 dBFS after drive), a quadratic
+          round-off into a hard ceiling at 1. The most transparent below the
+          knee, the most aggressive above it. Odd harmonics.
+
+    Asymmetry (-1..+1) biases whichever character is selected: + adds a bias
+    before the curve that grows with level (more 2nd harmonic), - takes away
+    the character's own bias and pushes harder into its odd knee (more 3rd).
+    Every curve is normalised to unity slope at zero whatever the bias, so
+    small signals pass unchanged; the bias leaves a DC offset on loud
+    signals, which the caller removes (BandSaturator blocks DC on the
+    distortion only).
+
+    Anti-aliasing: first-order ADAA on what the curve adds (f(x) - x), with
+    the clean part through a matching half-sample allpass, so small signals
+    stay flat to the top and only half a sample late at the processing rate.
+    LatencyPad pads that to whole base-rate samples.
+
+    prepare() takes the rate the saturator runs at (the oversampled rate).
+    Real-time safe: no allocation. */
+class AnalogSaturator
+{
+public:
+    enum class Character { tape = 0, tube, iron, clip };
+
+    void prepare (double processingRate) noexcept;
+    void reset() noexcept;
+
+    /** u is the signal already multiplied by the drive gain. */
+    double process (double u, Character character) noexcept;
+
+    /** -1..+1: odd (-) to even (+). Cheap; may be set every sample. */
+    void setAsymmetry (double amount) noexcept { asymmetry = std::clamp (amount, -1.0, 1.0); }
+
+    /** The static curves on their own (no bias, no layers): unity slope at 0. */
+    static double shape (double x, Character character) noexcept;
+
+    /** The clip curve's knee and ceiling. */
+    static constexpr double clipKnee = 0.5, clipCeiling = 1.0;
+
+    /** The same half-sample allpass the saturator puts on the clean part. */
+    struct HalfSampleDelay
+    {
+        static constexpr double coefficient = 1.0 / 3.0;   // first-order Thiran, D = 0.5
+        double in = 0.0, out = 0.0;
+        double process (double x) noexcept
+        {
+            out = coefficient * x + in - coefficient * out;
+            in = x;
+            return out;
+        }
+        void reset() noexcept { in = out = 0.0; }
+    };
+
+    /** Pads the saturator's half-sample delay (at the rate it runs at) out to
+        whole base-rate samples: an integer delay plus a first-order Thiran
+        allpass. At 1x the pad is 1.5 samples (2 in all); oversampled, it
+        brings the total to one base-rate sample. */
+    struct LatencyPad
+    {
+        /** Base-rate samples the saturator plus the pad add. */
+        static constexpr int baseLatency (int factor) noexcept { return factor <= 1 ? 2 : 1; }
+
+        void setOversamplingFactor (int factor) noexcept
+        {
+            factor = std::clamp (factor, 1, 4);
+            const auto fraction = factor == 1 ? 1.5 : 0.5;
+            integer = factor == 1 ? 0 : factor - 1;
+            coefficient = (1.0 - fraction) / (1.0 + fraction);
+            reset();
+        }
+
+        double process (double x) noexcept
+        {
+            if (integer > 0)
+            {
+                const auto delayed = line[(size_t) pos];
+                line[(size_t) pos] = x;
+                pos = pos + 1 == integer ? 0 : pos + 1;
+                x = delayed;
+            }
+            out = coefficient * x + in - coefficient * out;
+            in = x;
+            return out;
+        }
+
+        void reset() noexcept
+        {
+            line = {};
+            pos = 0;
+            in = out = 0.0;
+        }
+
+    private:
+        std::array<double, 3> line {};
+        int integer = 0, pos = 0;
+        double coefficient = -0.2, in = 0.0, out = 0.0;
+    };
+
+    /** tanh to within 3e-7, several times cheaper than std::tanh. */
+    static double fastTanh (double x) noexcept;
+
+    /** Tape's high-frequency self-erasure, on by default. */
+    void setSelfErasure (bool on) noexcept { selfErasureOn = on; }
+
+    /** Current envelope of the driven signal (for tests). */
+    double envelope() const noexcept { return env; }
+
+    /** TPT one-pole low-pass, with the linear form Iron's exact
+        de-emphasis needs. */
+    struct OnePole
+    {
+        double a = 0.0, s = 0.0;
+        void setCoefficients (double hz, double rate) noexcept
+        {
+            const auto g = std::tan (std::numbers::pi * std::clamp (hz, 1.0, 0.49 * rate) / rate);
+            a = g / (1.0 + g);
+        }
+        void reset() noexcept { s = 0.0; }
+        double gain() const noexcept { return a; }
+        double offset() const noexcept { return (1.0 - a) * s; }
+        double processLowPass (double x) noexcept
+        {
+            const auto v = (x - s) * a;
+            const auto lp = v + s;
+            s = lp + v;
+            return lp;
+        }
+    };
+
+private:
+    double hysteresis (double u, double width, double amount) noexcept;
+    double antialiased (double x, Character character, double bias, double gain) noexcept;
+
+    double attack = 0.0, release = 0.0, slowAttack = 0.0, slowRelease = 0.0;
+    double env = 0.0, slowEnv = 0.0, play = 0.0;
+    double previousInput = 0.0;   // the curve's input one sample ago (ADAA)
+    double asymmetry = 0.0;
+    HalfSampleDelay cleanDelay;   // lines the clean part up with the ADAA output
+    bool selfErasureOn = true;
+    OnePole hfSplit, fluxPre, fluxPost;
+};
+
+} // namespace tmq::dsp

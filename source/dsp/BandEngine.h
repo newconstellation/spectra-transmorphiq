@@ -1,8 +1,10 @@
 #pragma once
 
+#include "BandSaturator.h"
 #include "Crossover.h"
 #include "TransientShaper.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -14,9 +16,14 @@ namespace tmq::dsp
     band's part of the image, then the sum.
 
     Per band: routing (Stereo, Mid, Side, M/S split), the transient shaper
-    on the band's part of the image, and the band's trim. The saturator slots
-    in next. With every band neutral the output is the crossover's allpass
-    sum: flat magnitude.
+    on the band's part of the image, the saturator (BandSaturator), in the
+    order the Order switch sets, and the band's trim. With every band
+    neutral and Sat Mix at 0 the output is the crossover's allpass sum, one
+    saturator latency late: flat magnitude.
+
+    Changing the order dips the output (5 ms out, switch, 5 ms in) instead
+    of crossfading: both orders would have to run, with their own state, to
+    crossfade.
 
     Plain C++, no allocation; run on the audio thread. */
 class BandEngine
@@ -26,6 +33,11 @@ public:
 
     /** Which part of the stereo image a band works on (as tmq::BandMode). */
     enum class Mode { stereo = 0, mid, side, split };
+
+    /** Order inside each band (as tmq::Order). */
+    enum class Order { transientFirst = 0, saturationFirst };
+
+    static constexpr double orderFadeSeconds = 0.005;
 
     struct BandSettings
     {
@@ -39,12 +51,20 @@ public:
     /** Lowest frequency the bottom band's detector holds for (Hz). */
     static constexpr double lowestBandHz = 30.0;
 
-    /** maxDelaySamples: room for the lookahead, at the processing rate. */
-    void prepare (double processingRate, int maxDelaySamples = 0)
+    /** maxDelaySamples: room for the lookahead, at the processing rate.
+        oversamplingFactor: processing rate / base rate (for the saturators'
+        latency pad). */
+    void prepare (double processingRate, int maxDelaySamples = 0, int oversamplingFactor = 1)
     {
         rate = processingRate > 0.0 ? processingRate : 48000.0;
         for (int b = 0; b < numBands; ++b)
+        {
             shapers[(size_t) b].prepare (rate, lowestFrequency (b), maxDelaySamples);
+            saturators[(size_t) b].prepare (rate, oversamplingFactor);
+        }
+        orderStep = 1.0 / std::max (1.0, orderFadeSeconds * rate);
+        order = targetOrder;
+        orderGain = 1.0;
         gainCoefficient = std::exp (-1.0 / (gainSmoothingSeconds * rate));
         smoother.prepare (rate, crossovers);
         smoother.snap();
@@ -60,7 +80,12 @@ public:
             x.reset();
         for (auto& t : shapers)
             t.reset();
+        for (auto& t : saturators)
+            t.reset();
     }
+
+    /** Base-rate samples the saturators add (the same on every band). */
+    static constexpr int saturationLatency (int oversamplingFactor) noexcept { return BandSaturator::latency (oversamplingFactor); }
 
     void setCrossovers (const CrossoverFrequencies& f) noexcept
     {
@@ -71,6 +96,13 @@ public:
     }
 
     void setShaper (int band, const TransientShaper::Settings& s) noexcept { shapers[(size_t) band].setSettings (s); }
+
+    void setSaturation (int band, const BandSaturator::Settings& s) noexcept { saturators[(size_t) band].setSettings (s); }
+
+    void setOrder (Order o) noexcept { targetOrder = o; }
+
+    /** Auto-gain match of a band's saturator right now (linear). */
+    double saturationAutoGain (int band) const noexcept { return saturators[(size_t) band].autoGain(); }
 
     /** Lookahead: every band's audio is delayed the same, the detectors less. */
     void setDelays (int audioSamples, int detectorSamples) noexcept
@@ -88,6 +120,10 @@ public:
         smoother.snap();
         smoother.next (coefficients);
         snapGains();
+        for (auto& t : saturators)
+            t.snap();
+        order = targetOrder;
+        orderGain = 1.0;
     }
 
     void setBand (int band, const BandSettings& s) noexcept
@@ -111,6 +147,8 @@ public:
         {
             smoother.next (coefficients);
             stepGains();
+            stepOrder();
+            const bool saturationFirst = order == Order::saturationFirst;
 
             splitters[0].process (mid[i], coefficients, bm);
             if (side != nullptr)
@@ -121,13 +159,17 @@ public:
             {
                 auto bandMid = static_cast<float> (bm[b]);
                 auto bandSide = side != nullptr ? static_cast<float> (bs[b]) : 0.0f;
+                if (saturationFirst)
+                    saturators[b].process (bandMid, bandSide);
                 shapers[b].process (bandMid, bandSide);
+                if (! saturationFirst)
+                    saturators[b].process (bandMid, bandSide);
                 m += gains[b][0] * bandMid;
                 s += gains[b][1] * bandSide;
             }
-            mid[i] = static_cast<float> (m);
+            mid[i] = static_cast<float> (orderGain * m);
             if (side != nullptr)
-                side[i] = static_cast<float> (s);
+                side[i] = static_cast<float> (orderGain * s);
         }
     }
 
@@ -167,6 +209,18 @@ private:
 
     void snapGains() noexcept { gains = targets; }
 
+    void stepOrder() noexcept
+    {
+        if (order != targetOrder)
+        {
+            orderGain = std::max (0.0, orderGain - orderStep);
+            if (orderGain <= 0.0)
+                order = targetOrder;
+        }
+        else if (orderGain < 1.0)
+            orderGain = std::min (1.0, orderGain + orderStep);
+    }
+
     void stepGains() noexcept
     {
         for (size_t b = 0; b < numBands; ++b)
@@ -184,6 +238,9 @@ private:
     std::array<SvfCoefficients, 3> coefficients {};
     std::array<Crossover4, 2> splitters;
     std::array<TransientShaper, numBands> shapers;
+    std::array<BandSaturator, numBands> saturators;
+    Order order = Order::transientFirst, targetOrder = Order::transientFirst;
+    double orderGain = 1.0, orderStep = 1.0;
     std::array<BandSettings, numBands> settings {};
     std::array<std::array<double, 2>, numBands> gains {}, targets {};
     int solo = -1;

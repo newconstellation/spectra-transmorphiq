@@ -82,6 +82,7 @@ public:
 
 private:
     void updateFromParameters() noexcept;
+    void resetMixDry() noexcept;
     dsp::CrossoverFrequencies currentCrossovers() const noexcept;
     void updateLatency();
     int lookaheadLatency() const noexcept;   // base-rate samples while lookahead is on
@@ -97,6 +98,9 @@ private:
     std::array<std::atomic<float>*, 3> crossoverParams {};
     std::atomic<float>* link = nullptr;
     std::atomic<float>* lookahead = nullptr;
+    std::atomic<float>* order = nullptr;
+    std::atomic<float>* autoGain = nullptr;
+    std::atomic<float>* driveAll = nullptr;
     struct BandParams
     {
         std::atomic<float>* on = nullptr;
@@ -107,6 +111,11 @@ private:
         std::atomic<float>* sideAttack = nullptr;
         std::atomic<float>* sideSustain = nullptr;
         std::atomic<float>* speed = nullptr;
+        std::atomic<float>* drive = nullptr;
+        std::atomic<float>* character = nullptr;
+        std::atomic<float>* asymmetry = nullptr;
+        std::atomic<float>* blend = nullptr;
+        std::atomic<float>* satMix = nullptr;
     };
     std::array<BandParams, numBands> bandParams {};
     juce::AudioParameterBool* bypassParam = nullptr;
@@ -137,6 +146,15 @@ private:
     dsp::CrossoverSmoother drySmoother;
     std::array<dsp::SvfCoefficients, 3> dryCoefficients {};
     std::array<dsp::CrossoverAllpass, 2> dryAllpass;
+    // At 1x the bands' saturator pads are Thiran allpasses (2 samples in
+    // all), not exact delays: the Mix's dry side gets the same chain in
+    // place of its last 2 samples of delay, so the two stay in phase at the
+    // top. Oversampled, the chain's phase error is under 2 degrees.
+    dsp::LatencyDelay mixDryDelay;
+    juce::AudioBuffer<float> mixDryBuffer;
+    std::array<dsp::AnalogSaturator::HalfSampleDelay, 2> mixDryHalf;
+    std::array<dsp::AnalogSaturator::LatencyPad, 2> mixDryPad;
+    bool mixDryThiran = false;
     bool suspended = false;
 
     std::array<std::atomic<float>, 2> inputPeaks {}, outputPeaks {};

@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <vector>
+
 #include <cmath>
 #include <cstdio>
 #include <numbers>
@@ -23,6 +26,14 @@ namespace
         auto* param = p.apvts.getParameter (id);
         ASSERT_NE (param, nullptr) << id;
         param->setValueNotifyingHost (param->convertTo0to1 (value));
+    }
+
+    /** Sat Mix at 0 on every band: the saturators pass the band clean (with
+        their latency), so only the crossover and the shaper are measured. */
+    void cleanSaturation (TransmorphiqProcessor& p)
+    {
+        for (int b = 0; b < tmq::numBands; ++b)
+            setParam (p, tmq::bandParamId (b, "satmix"), 0.0f);
     }
 
     float valueOf (TransmorphiqProcessor& p, const juce::String& id)
@@ -148,13 +159,15 @@ TEST_F (ProcessorTest, OversamplingIsNotAutomatable)
 
 // ---- Signal frame ----
 
-TEST_F (ProcessorTest, NeutralIsFlatWithoutOversamplingOrLatency)
+TEST_F (ProcessorTest, NeutralIsFlatAtOneTimesWithOnlyTheSaturatorsLatency)
 {
     // With every band neutral the crossover sums to an allpass: flat
-    // magnitude, a phase shift around the crossovers, no latency at 1x.
+    // magnitude, a phase shift around the crossovers. At 1x the only
+    // latency is the saturators' anti-aliasing pad: 2 samples.
     setParam (processor, "os", 0.0f);
+    cleanSaturation (processor);
     processor.prepareToPlay (fs, blockSize);
-    EXPECT_EQ (processor.getLatencySamples(), 0);
+    EXPECT_EQ (processor.getLatencySamples(), 2);
     for (double f : { 30.0, 120.0, 400.0, 1000.0, 3000.0, 6000.0, 12000.0, 20000.0 })
     {
         const auto [m, s] = measureMidSide (processor, f, 1.0f, 0.3f);
@@ -268,7 +281,7 @@ TEST_F (ProcessorTest, LookaheadAddsAFixedLatency)
 {
     setParam (processor, "os", 0.0f);
     processor.prepareToPlay (fs, blockSize);
-    EXPECT_EQ (processor.getLatencySamples(), 0);
+    EXPECT_EQ (processor.getLatencySamples(), 2);   // the saturators' pad
 
     juce::AudioBuffer<float> buffer (2, blockSize);
     juce::MidiBuffer midi;
@@ -277,17 +290,17 @@ TEST_F (ProcessorTest, LookaheadAddsAFixedLatency)
     {
         setParam (processor, "lookahead", ms);
         processor.processBlock (buffer, midi);
-        EXPECT_EQ (processor.getLatencySamples(), 240) << ms;   // 5 ms at 48 kHz, whatever the time
+        EXPECT_EQ (processor.getLatencySamples(), 2 + 240) << ms;   // 5 ms at 48 kHz, whatever the time
     }
     setParam (processor, "lookahead", 0.0f);
     processor.processBlock (buffer, midi);
-    EXPECT_EQ (processor.getLatencySamples(), 0);
+    EXPECT_EQ (processor.getLatencySamples(), 2);
 
     // With oversampling it adds to the filters' latency.
     setParam (processor, "os", 1.0f);
     setParam (processor, "lookahead", 2.0f);
     processor.prepareToPlay (fs, blockSize);
-    EXPECT_EQ (processor.getLatencySamples(), 49 + 240);
+    EXPECT_EQ (processor.getLatencySamples(), 49 + 1 + 240);   // filters, saturators, lookahead
 }
 
 TEST_F (ProcessorTest, MixStaysAlignedWithLookahead)
@@ -335,10 +348,175 @@ TEST_F (ProcessorTest, AttackLiftsHitsAndShowsOnTheMeters)
 TEST_F (ProcessorTest, SideAmountsApplyOnlyInSplitMode)
 {
     setParam (processor, "os", 0.0f);
+    cleanSaturation (processor);
     setParam (processor, "b3_satk", 100.0f);
     // Stereo: the Side follows the (zero) Mid amounts, so nothing moves.
     setParam (processor, "b3_mode", 0.0f);
     EXPECT_NEAR (measureMidSide (processor, 2500.0, 1.0f, 0.5f).second, 0.0, 0.01);
+}
+
+// ---- Saturation ----
+
+namespace
+{
+    /** Feeds a sine (the same on both channels) for `seconds`; returns the
+        output's left channel. */
+    std::vector<double> captureLeft (TransmorphiqProcessor& p, double freq, double amp, double seconds = 1.0,
+                                     const std::function<void (int)>& atBlock = {})
+    {
+        p.prepareToPlay (fs, blockSize);
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+        std::vector<double> out;
+        const auto total = static_cast<int> (seconds * fs);
+        for (int start = 0; start < total; start += blockSize)
+        {
+            if (atBlock)
+                atBlock (start);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const auto x = static_cast<float> (amp * std::sin (2.0 * std::numbers::pi * freq * (start + i) / fs));
+                buffer.setSample (0, i, x);
+                buffer.setSample (1, i, x);
+            }
+            p.processBlock (buffer, midi);
+            for (int i = 0; i < blockSize; ++i)
+                out.push_back (buffer.getSample (0, i));
+        }
+        return out;
+    }
+
+    /** Amplitude of one frequency over the second half of x (Hann window, so
+        a stretch that is not a whole number of periods does not leak). */
+    double toneAmplitude (const std::vector<double>& x, double freq)
+    {
+        double re = 0.0, im = 0.0, weight = 0.0;
+        const auto start = x.size() / 2;
+        const auto n = static_cast<double> (x.size() - start);
+        for (auto i = start; i < x.size(); ++i)
+        {
+            const auto hann = 0.5 - 0.5 * std::cos (2.0 * std::numbers::pi * static_cast<double> (i - start) / n);
+            const auto w = 2.0 * std::numbers::pi * freq * static_cast<double> (i) / fs;
+            re += hann * x[i] * std::cos (w);
+            im += hann * x[i] * std::sin (w);
+            weight += hann;
+        }
+        return 2.0 * std::hypot (re, im) / weight;
+    }
+
+    double thdPercent (const std::vector<double>& x, double freq)
+    {
+        double h = 0.0;
+        for (int k = 2; k * freq < 20000.0; ++k)
+            h += std::pow (toneAmplitude (x, k * freq), 2.0);
+        return 100.0 * std::sqrt (h) / toneAmplitude (x, freq);
+    }
+
+    double rmsOfSecondHalf (const std::vector<double>& x)
+    {
+        double sum = 0.0;
+        for (auto i = x.size() / 2; i < x.size(); ++i)
+            sum += x[i] * x[i];
+        return std::sqrt (sum / static_cast<double> (x.size() - x.size() / 2));
+    }
+}
+
+TEST_F (ProcessorTest, DefaultDriveStaysUnderOnePercentThd)
+{
+    // Half travel (-6 dB) on a -12 dBFS sine, every character: gentle colour.
+    const auto level = std::pow (10.0, -12.0 / 20.0);
+    for (auto c : { 0.0f, 1.0f, 2.0f, 3.0f })
+    {
+        for (int b = 0; b < tmq::numBands; ++b)
+            setParam (processor, tmq::bandParamId (b, "char"), c);
+        const auto thd = thdPercent (captureLeft (processor, 1000.0, level), 1000.0);
+        std::printf ("  character %d: %.2f%% THD at the default drive\n", (int) c, thd);
+        EXPECT_LT (thd, 1.0) << c;
+    }
+}
+
+TEST_F (ProcessorTest, DriveAllPushesEveryBandWhileAutoGainHoldsTheLevel)
+{
+    const auto level = std::pow (10.0, -12.0 / 20.0);
+    setParam (processor, "drive_all", 12.0f);
+    for (double f : { 80.0, 400.0, 2500.0 })   // one band each
+    {
+        const auto y = captureLeft (processor, f, level, 1.5);
+        EXPECT_GT (thdPercent (y, f), 1.0) << f;
+        EXPECT_NEAR (juce::Decibels::gainToDecibels (rmsOfSecondHalf (y) / (level / std::sqrt (2.0))), 0.0, 1.0) << f;
+    }
+    // Without auto-gain the drive is gain too: -6 + 12 dB on a quiet tone.
+    setParam (processor, "autogain", 0.0f);
+    const auto quiet = captureLeft (processor, 400.0, 0.001);
+    EXPECT_NEAR (juce::Decibels::gainToDecibels (toneAmplitude (quiet, 400.0) / 0.001), 6.0, 0.2);
+}
+
+TEST_F (ProcessorTest, MixStaysInPhaseWithTheSaturatorsAtEveryFactor)
+{
+    // Quiet (the saturators are linear there), half wet: saturating the
+    // bands must not move the Mix's response anywhere up to the top. At 1x
+    // the dry side carries the saturators' allpass pad, so it stays flat.
+    // (Oversampled, the base-rate crossover allpass on the dry side already
+    // differs a little from the bands' near 20 kHz: that is the crossover's.)
+    setParam (processor, "mix", 50.0f);
+    for (auto os : { 0.0f, 1.0f, 2.0f })
+    {
+        setParam (processor, "os", os);
+        for (double f : { 1000.0, 10000.0, 15000.0, 18000.0 })
+        {
+            auto withSatMix = [&] (float amount)
+            {
+                for (int b = 0; b < tmq::numBands; ++b)
+                    setParam (processor, tmq::bandParamId (b, "satmix"), amount);
+                return measureMidSide (processor, f, 0.01f, 0.005f).first;
+            };
+            const auto clean = withSatMix (0.0f), saturated = withSatMix (100.0f);
+            EXPECT_NEAR (saturated, clean, 0.02) << "os " << os << " f " << f;
+            if (os < 0.5f)
+            {
+                EXPECT_NEAR (saturated, 0.0, 0.02) << "f " << f;
+            }
+        }
+    }
+}
+
+TEST_F (ProcessorTest, HarmonicsBlendKeepsTheBandsLevel)
+{
+    // Heavy drive on a loud tone: Harmonics leaves the fundamental where it
+    // was and adds the products on top.
+    for (int b = 0; b < tmq::numBands; ++b)
+    {
+        setParam (processor, tmq::bandParamId (b, "blend"), 1.0f);
+        setParam (processor, tmq::bandParamId (b, "drive"), 18.0f);
+        setParam (processor, tmq::bandParamId (b, "char"), 3.0f);   // Clip
+    }
+    const auto y = captureLeft (processor, 400.0, 0.25);
+    EXPECT_NEAR (juce::Decibels::gainToDecibels (toneAmplitude (y, 400.0) / 0.25), 0.0, 0.5);
+    EXPECT_GT (thdPercent (y, 400.0), 3.0);
+}
+
+TEST_F (ProcessorTest, OrderSwitchDipsWithoutClicks)
+{
+    // Switching the order mid-tone fades the bands out and back in: no step
+    // bigger than the tone's own.
+    setParam (processor, "b2_atk", 80.0f);
+    setParam (processor, "b2_drive", 12.0f);
+    const auto y = captureLeft (processor, 300.0, 0.3, 1.0, [this] (int start)
+    {
+        if (start == 24 * blockSize)
+            setParam (processor, "order", 1.0f);
+    });
+    double steady = 0.0, around = 0.0;
+    for (size_t i = 1; i < y.size(); ++i)
+    {
+        const auto step = std::abs (y[i] - y[i - 1]);
+        if (i > 10 * blockSize && i < 24 * blockSize)
+            steady = std::max (steady, step);
+        else if (i >= 24 * blockSize && i < 40 * blockSize)
+            around = std::max (around, step);
+    }
+    EXPECT_LT (around, steady * 1.2);
+    EXPECT_GT (rmsOfSecondHalf (y), 0.1);   // back after the dip
 }
 
 TEST_F (ProcessorTest, MonoWorks)

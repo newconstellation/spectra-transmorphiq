@@ -39,6 +39,9 @@ TransmorphiqProcessor::TransmorphiqProcessor()
     crossoverParams = { raw (ids::crossover1), raw (ids::crossover2), raw (ids::crossover3) };
     link         = raw (ids::link);
     lookahead    = raw (ids::lookahead);
+    order        = raw (ids::order);
+    autoGain     = raw (ids::autoGain);
+    driveAll     = raw (ids::driveAll);
     for (int b = 0; b < numBands; ++b)
     {
         auto& p = bandParams[(size_t) b];
@@ -50,6 +53,11 @@ TransmorphiqProcessor::TransmorphiqProcessor()
         p.sideAttack = apvts.getRawParameterValue (bandParamId (b, ids::sideAttack));
         p.sideSustain = apvts.getRawParameterValue (bandParamId (b, ids::sideSustain));
         p.speed = apvts.getRawParameterValue (bandParamId (b, ids::speed));
+        p.drive = apvts.getRawParameterValue (bandParamId (b, ids::drive));
+        p.character = apvts.getRawParameterValue (bandParamId (b, ids::character));
+        p.asymmetry = apvts.getRawParameterValue (bandParamId (b, ids::asymmetry));
+        p.blend = apvts.getRawParameterValue (bandParamId (b, ids::blend));
+        p.satMix = apvts.getRawParameterValue (bandParamId (b, ids::satMix));
     }
 
     using OS = juce::dsp::Oversampling<float>;
@@ -87,6 +95,7 @@ void TransmorphiqProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
 
     const auto maxBlock = juce::jmax (1, samplesPerBlock);
     dryBuffer.setSize (2, maxBlock);
+    mixDryBuffer.setSize (2, maxBlock);
 
     int maxLatency = 0;
     for (auto& set : oversamplers)
@@ -96,7 +105,10 @@ void TransmorphiqProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
             os->reset();
             maxLatency = juce::jmax (maxLatency, (int) std::ceil (os->getLatencyInSamples()));
         }
-    dryDelay.prepare (maxLatency + lookaheadLatency());
+    dryDelay.prepare (maxLatency + lookaheadLatency() + dsp::BandEngine::saturationLatency (1));
+    mixDryDelay.prepare (maxLatency + lookaheadLatency() + dsp::BandEngine::saturationLatency (1));
+    for (auto& p : mixDryPad)
+        p.setOversamplingFactor (1);
     oversampledPad.prepare (4);
     oversamplingIndex = -1;  // force updateLatency() to apply
     lookaheadOn = false;
@@ -159,11 +171,16 @@ void TransmorphiqProcessor::updateLatency()
     oversampledPad.setDelay (pad);
     oversampledPad.reset();
     // The engine runs at the oversampled rate: its filters start over.
-    engine.prepare (engineRate, lookaheadLatency() * 4);
+    engine.prepare (engineRate, lookaheadLatency() * 4, factor);
     setEngineDelays();
+    // Every band's saturator pads its anti-aliasing delay to whole base-rate samples.
+    latency += dsp::BandEngine::saturationLatency (factor);
     if (lookaheadOn)
         latency += lookaheadLatency();
     dryDelay.setDelay (latency);
+    mixDryThiran = factor == 1;
+    mixDryDelay.setDelay (latency - (mixDryThiran ? dsp::BandEngine::saturationLatency (1) : 0));
+    resetMixDry();
     setLatencySamples (latency);
     bypassSwitch.setLatency (latency);
 }
@@ -214,7 +231,23 @@ void TransmorphiqProcessor::updateFromParameters() noexcept
         t.channels = mode == dsp::BandEngine::Mode::mid ? T::Channels::mid
                    : mode == dsp::BandEngine::Mode::side ? T::Channels::side : T::Channels::both;
         engine.setShaper (b, t);
+
+        // Saturation: Stereo bands saturate Left/Right, the others Mid/Side.
+        // An off band passes clean (same latency).
+        using S = dsp::BandSaturator;
+        S::Settings s;
+        s.driveDb = static_cast<double> (p.drive->load() + driveAll->load());
+        s.character = static_cast<S::Character> (juce::jlimit (0, 3, juce::roundToInt (p.character->load())));
+        s.asymmetry = p.asymmetry->load() / 100.0;
+        s.harmonicsOnly = juce::roundToInt (p.blend->load()) == static_cast<int> (Blend::harmonics);
+        s.mix = on ? p.satMix->load() / 100.0 : 0.0;
+        s.autoGain = autoGain->load() > 0.5f;
+        s.domain = mode == dsp::BandEngine::Mode::stereo ? S::Domain::leftRight : S::Domain::midSide;
+        s.applies = { mode != dsp::BandEngine::Mode::side, mode != dsp::BandEngine::Mode::mid };
+        engine.setSaturation (b, s);
     }
+    engine.setOrder (juce::roundToInt (order->load()) == static_cast<int> (Order::saturationThenTransient)
+                         ? dsp::BandEngine::Order::saturationFirst : dsp::BandEngine::Order::transientFirst);
     engine.setSolo (soloBand.load());
 
     inputGainSmoothed.setTargetValue (juce::Decibels::decibelsToGain (inputGain->load()));
@@ -306,9 +339,23 @@ void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         // Global mix against the (latency-aligned) dry input, output trim,
         // and the bypass dip.
         for (int ch = 0; ch < numChannels; ++ch)
+        {
+            mixDryBuffer.copyFrom (ch, 0, dryBuffer, ch, 0, n);
+            mixDryDelay.process (ch, mixDryBuffer.getWritePointer (ch), n);
+            if (mixDryThiran)
+            {
+                auto* d = mixDryBuffer.getWritePointer (ch);
+                auto& half = mixDryHalf[(size_t) ch];
+                auto& pad = mixDryPad[(size_t) ch];
+                for (int i = 0; i < n; ++i)
+                    d[i] = static_cast<float> (pad.process (half.process (d[i])));
+            }
             dryDelay.process (ch, dryBuffer.getWritePointer (ch), n);
+        }
         const float* dryL = dryBuffer.getReadPointer (0);
         const float* dryR = stereo ? dryBuffer.getReadPointer (1) : nullptr;
+        const float* mixDryInL = mixDryBuffer.getReadPointer (0);
+        const float* mixDryInR = stereo ? mixDryBuffer.getReadPointer (1) : nullptr;
 
         float outPeakL = 0.0f, outPeakR = 0.0f;
         for (int i = 0; i < n; ++i)
@@ -322,8 +369,8 @@ void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
             // phase with the summed bands (no comb at the crossovers). The
             // bypass dry side stays the plain delayed input.
             drySmoother.next (dryCoefficients);
-            const auto mixDryL = static_cast<float> (dryAllpass[0].process (dryL[i], dryCoefficients));
-            const auto mixDryR = stereo ? static_cast<float> (dryAllpass[1].process (dryR[i], dryCoefficients)) : 0.0f;
+            const auto mixDryL = static_cast<float> (dryAllpass[0].process (mixDryInL[i], dryCoefficients));
+            const auto mixDryR = stereo ? static_cast<float> (dryAllpass[1].process (mixDryInR[i], dryCoefficients)) : 0.0f;
             auto blend = [wetAmount] (float w, float d) { return d + wetAmount * (w - d); };
             left[i] = wet * blend (left[i], mixDryL) * out + dry * dryL[i];
             outPeakL = juce::jmax (outPeakL, std::abs (left[i]));
@@ -372,6 +419,16 @@ void TransmorphiqProcessor::resetProcessingPath() noexcept
     drySmoother.snap();
     for (auto& ap : dryAllpass)
         ap.reset();
+    resetMixDry();
+}
+
+void TransmorphiqProcessor::resetMixDry() noexcept
+{
+    mixDryDelay.reset();
+    for (auto& h : mixDryHalf)
+        h.reset();
+    for (auto& p : mixDryPad)
+        p.reset();
 }
 
 void TransmorphiqProcessor::processBypassed (juce::AudioBuffer<float>& buffer, int numChannels) noexcept
