@@ -25,6 +25,7 @@ namespace ids
     inline constexpr auto outputGain   = "out_gain";
     inline constexpr auto width        = "width";
     inline constexpr auto oversampling = "os";
+    inline constexpr auto antiAlias    = "aa";
     inline constexpr auto bypass       = "bypass";
 
     // Per-band suffixes, joined to a band prefix as "<prefix>_<suffix>"

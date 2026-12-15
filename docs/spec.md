@@ -156,6 +156,16 @@ In the full plugin at the default drive: 0.19 / 0.16 / 0.07 / 0.00 %.
   (in phase up to 18 kHz). Reported latency is now 2 (1x), 50/61 (max
   quality 2x/4x) and 32/39 (standard).
 
+### Anti-alias modes (prototype, for A/B listening)
+
+`aa` (Anti-alias, not automatable, default ADAA): Off, ADAA (first order, as
+built above) or ADAA 2 (second order: the curve's second antiderivative, a
+triangle-weighted average over the last three inputs, plus second-order ADAA
+on Tape's and Iron's hysteresis clamp, which first-order ADAA left aliasing).
+Every mode pads to the same latency (`LatencyPad`), so switching never moves
+the plugin's latency. Results and reading: docs/adaa-measurements.md
+(`tm_alias`). The default stays ADAA until the listening test decides.
+
 ## CPU
 
 `tm_bench` (tests/ProcessorBench.cpp, built with the plugin, not run by

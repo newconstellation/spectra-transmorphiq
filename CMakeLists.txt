@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SPECTRA_TRANSMORPHIQ VERSION 0.0.6 LANGUAGES C CXX)
+project(SPECTRA_TRANSMORPHIQ VERSION 0.0.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -119,6 +119,11 @@ if(SH_BUILD_TESTS)
         tests/AnalogSaturatorTests.cpp
         tests/BandSaturatorTests.cpp)
     target_link_libraries(tm_dsp_tests PRIVATE tm_dsp GTest::gtest_main)
+
+    # Aliasing / CPU report for the saturators' anti-alias modes (not run by ctest).
+    add_executable(tm_alias tests/AliasMeasure.cpp)
+    target_link_libraries(tm_alias PRIVATE tm_dsp)
+    target_compile_options(tm_alias PRIVATE ${TM_WARNINGS})
     target_compile_options(tm_dsp_tests PRIVATE ${TM_WARNINGS})
     include(GoogleTest)
     # PRE_TEST: list the tests when ctest runs, not at link time. Xcode signs

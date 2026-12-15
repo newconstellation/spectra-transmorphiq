@@ -32,10 +32,19 @@ namespace tmq::dsp
     signals, which the caller removes (BandSaturator blocks DC on the
     distortion only).
 
-    Anti-aliasing: first-order ADAA on what the curve adds (f(x) - x), with
-    the clean part through a matching half-sample allpass, so small signals
-    stay flat to the top and only half a sample late at the processing rate.
-    LatencyPad pads that to whole base-rate samples.
+    Anti-aliasing (AntiAlias, set in prepare()): antiderivative anti-aliasing
+    (ADAA) on what the curve adds (f(x) - x) only, with the clean part through
+    a matching delay, so small signals stay flat to the top whatever the mode.
+    - off:   the bare curve, no delay.
+    - adaa1: first order (the average of the curve along the line between
+             the last two inputs); clean part through a half-sample allpass.
+    - adaa2: second order (a triangle-weighted average over the last three
+             inputs: steeper alias rejection), on the curve and on Tape's
+             and Iron's hysteresis (a hard clamp, which would otherwise
+             alias on its own); two samples late in all, the clean part
+             through a two-sample delay.
+    LatencyPad pads each to the same whole base-rate samples, so switching
+    modes never changes the plugin's latency.
 
     prepare() takes the rate the saturator runs at (the oversampled rate).
     Real-time safe: no allocation. */
@@ -43,8 +52,16 @@ class AnalogSaturator
 {
 public:
     enum class Character { tape = 0, tube, iron, clip };
+    enum class AntiAlias { off = 0, adaa1, adaa2 };
 
-    void prepare (double processingRate) noexcept;
+    void prepare (double processingRate, AntiAlias mode = AntiAlias::adaa1) noexcept;
+    AntiAlias antiAlias() const noexcept { return aaMode; }
+
+    /** The saturator's own delay at the rate it runs at, in samples. */
+    static constexpr double delay (AntiAlias mode) noexcept
+    {
+        return mode == AntiAlias::adaa1 ? 0.5 : mode == AntiAlias::adaa2 ? 2.0 : 0.0;
+    }
     void reset() noexcept;
 
     /** u is the signal already multiplied by the drive gain. */
@@ -59,7 +76,31 @@ public:
     /** The clip curve's knee and ceiling. */
     static constexpr double clipKnee = 0.5, clipCeiling = 1.0;
 
-    /** The same half-sample allpass the saturator puts on the clean part. */
+    /** The delay the saturator puts on the clean part, for each mode:
+        nothing (off), a half-sample allpass (adaa1), two samples (adaa2). */
+    struct CleanDelay
+    {
+        void setMode (AntiAlias m) noexcept { mode = m; reset(); }
+        double process (double x) noexcept
+        {
+            switch (mode)
+            {
+                case AntiAlias::off: return x;
+                case AntiAlias::adaa2: { const auto y = out; out = in; in = x; return y; }
+                case AntiAlias::adaa1: break;
+            }
+            out = (1.0 / 3.0) * x + in - (1.0 / 3.0) * out;
+            in = x;
+            return out;
+        }
+        void reset() noexcept { in = out = 0.0; }
+
+    private:
+        AntiAlias mode = AntiAlias::adaa1;
+        double in = 0.0, out = 0.0;
+    };
+
+    /** The half-sample allpass on its own (the adaa1 clean delay). */
     struct HalfSampleDelay
     {
         static constexpr double coefficient = 1.0 / 3.0;   // first-order Thiran, D = 0.5
@@ -73,20 +114,25 @@ public:
         void reset() noexcept { in = out = 0.0; }
     };
 
-    /** Pads the saturator's half-sample delay (at the rate it runs at) out to
-        whole base-rate samples: an integer delay plus a first-order Thiran
-        allpass. At 1x the pad is 1.5 samples (2 in all); oversampled, it
-        brings the total to one base-rate sample. */
+    /** Pads the saturator's delay (at the rate it runs at) out to whole
+        base-rate samples, the same in every mode: 2 samples at 1x, one
+        base-rate sample oversampled. adaa1 needs an integer delay plus a
+        first-order Thiran allpass (1.5 samples at 1x); the others only an
+        integer delay. */
     struct LatencyPad
     {
         /** Base-rate samples the saturator plus the pad add. */
         static constexpr int baseLatency (int factor) noexcept { return factor <= 1 ? 2 : 1; }
 
-        void setOversamplingFactor (int factor) noexcept
+        void setOversamplingFactor (int factor, AntiAlias mode = AntiAlias::adaa1) noexcept
         {
             factor = std::clamp (factor, 1, 4);
-            const auto fraction = factor == 1 ? 1.5 : 0.5;
-            integer = factor == 1 ? 0 : factor - 1;
+            const auto total = factor == 1 ? 2.0 : static_cast<double> (factor);
+            const auto pad = total - delay (mode);
+            fractional = mode == AntiAlias::adaa1;
+            // Thiran for D = 1.5 at 1x (as before), else 0.5 after an integer delay.
+            const auto fraction = fractional ? (factor == 1 ? 1.5 : 0.5) : 0.0;
+            integer = static_cast<int> (std::lround (pad - fraction));
             coefficient = (1.0 - fraction) / (1.0 + fraction);
             reset();
         }
@@ -100,6 +146,8 @@ public:
                 pos = pos + 1 == integer ? 0 : pos + 1;
                 x = delayed;
             }
+            if (! fractional)
+                return x;
             out = coefficient * x + in - coefficient * out;
             in = x;
             return out;
@@ -113,8 +161,9 @@ public:
         }
 
     private:
-        std::array<double, 3> line {};
+        std::array<double, 4> line {};
         int integer = 0, pos = 0;
+        bool fractional = true;
         double coefficient = -0.2, in = 0.0, out = 0.0;
     };
 
@@ -151,7 +200,12 @@ public:
 
 private:
     double hysteresis (double u, double width, double amount) noexcept;
+    double hysteresis2 (double u, double width, double amount) noexcept;
+    double looped (double u, double width, double amount) noexcept;
+    double aligned (double u) noexcept;
     double antialiased (double x, Character character, double bias, double gain) noexcept;
+    double antialiased2 (double x, Character character, double bias, double gain) noexcept;
+    double shaped (double x, Character character, double bias, double gain) noexcept;
 
     double attack = 0.0, release = 0.0, slowAttack = 0.0, slowRelease = 0.0;
     double env = 0.0, slowEnv = 0.0, play = 0.0;
@@ -161,7 +215,15 @@ private:
     double cachedIntegral = 0.0, cachedBias = 0.0, cachedGain = 1.0;
     int cachedBase = -1;
     bool cachedValid = false;
-    HalfSampleDelay cleanDelay;   // lines the clean part up with the ADAA output
+    // Second order: the input two samples ago, F2(u) of the last input and
+    // the first divided difference of F2 over the last two, with their curve.
+    double hystV1 = 0.0, hystV2 = 0.0, hystU1 = 0.0, delayedInput = 0.0;   // ADAA 2 hysteresis
+    double previousInput2 = 0.0, cached2Integral = 0.0, cached2Difference = 0.0;
+    double cached2Bias = 0.0, cached2Gain = 1.0;
+    int cached2Base = -1;
+    bool cached2Valid = false;
+    AntiAlias aaMode = AntiAlias::adaa1;
+    CleanDelay cleanDelay;   // lines the clean part up with the first-order ADAA output
     bool selfErasureOn = true;
     OnePole hfSplit, fluxPre, fluxPost;
 };

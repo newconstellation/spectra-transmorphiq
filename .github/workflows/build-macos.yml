@@ -43,6 +43,10 @@ jobs:
         continue-on-error: true
         run: ./build/tm_bench
 
+      - name: Anti-alias report (informational, not a gate)
+        continue-on-error: true
+        run: ./build/tm_alias
+
       - name: Prototype checks (crossover, transient shaper, THD)
         run: |
           python3 -m venv .venv

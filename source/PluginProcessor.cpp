@@ -35,6 +35,7 @@ TransmorphiqProcessor::TransmorphiqProcessor()
     width        = raw (ids::width);
     mix          = raw (ids::mix);
     oversampling = raw (ids::oversampling);
+    antiAliasParam = raw (ids::antiAlias);
     bypassParam  = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ids::bypass));
     crossoverParams = { raw (ids::crossover1), raw (ids::crossover2), raw (ids::crossover3) };
     link         = raw (ids::link);
@@ -134,6 +135,8 @@ void TransmorphiqProcessor::updateLatency()
     const auto design = oversamplingFilter.load();
     const auto lookaheadMs = static_cast<double> (lookahead->load());
     const bool wantLookahead = lookaheadMs > 0.0;
+    const auto aa = juce::jlimit (0, 2, juce::roundToInt (antiAliasParam->load()));
+    const auto aaMode = static_cast<dsp::AnalogSaturator::AntiAlias> (aa);
     const auto factor = 1 << index;
     const auto engineRate = currentSampleRate * factor;
 
@@ -146,13 +149,14 @@ void TransmorphiqProcessor::updateLatency()
         engine.setDelays (audio, audio - juce::roundToInt (lookaheadMs * 0.001 * engineRate));
     };
 
-    if (index == oversamplingIndex && design == activeFilter && wantLookahead == lookaheadOn)
+    if (index == oversamplingIndex && design == activeFilter && wantLookahead == lookaheadOn && aa == antiAliasIndex)
     {
         setEngineDelays();
         return;
     }
 
     oversamplingIndex = index;
+    antiAliasIndex = aa;
     activeFilter = design;
     lookaheadOn = wantLookahead;
     // The filters' latency can end in a fraction of a base-rate sample (4x
@@ -171,14 +175,17 @@ void TransmorphiqProcessor::updateLatency()
     oversampledPad.setDelay (pad);
     oversampledPad.reset();
     // The engine runs at the oversampled rate: its filters start over.
-    engine.prepare (engineRate, lookaheadLatency() * 4, factor);
+    engine.prepare (engineRate, lookaheadLatency() * 4, factor, aaMode);
     setEngineDelays();
     // Every band's saturator pads its anti-aliasing delay to whole base-rate samples.
     latency += dsp::BandEngine::saturationLatency (factor);
     if (lookaheadOn)
         latency += lookaheadLatency();
     dryDelay.setDelay (latency);
-    mixDryThiran = factor == 1;
+    // At 1x with first-order ADAA the wet path's last 2 samples are two
+    // allpasses (half-sample + 1.5-sample Thiran): the Mix's dry side runs
+    // the same. Every other combination is whole samples.
+    mixDryThiran = factor == 1 && aaMode == dsp::AnalogSaturator::AntiAlias::adaa1;
     mixDryDelay.setDelay (latency - (mixDryThiran ? dsp::BandEngine::saturationLatency (1) : 0));
     resetMixDry();
     setLatencySamples (latency);

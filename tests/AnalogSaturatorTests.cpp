@@ -36,10 +36,13 @@ namespace
     double amplitude (double dB) { return std::pow (10.0, dB / 20.0); }
 
     /** Runs a sine of `amp` (already driven) through a fresh saturator. */
-    std::vector<double> run (Character c, double freq, double amp, double rate = fs, double asym = 0.0, int seconds = 1)
+    using AntiAlias = AnalogSaturator::AntiAlias;
+
+    std::vector<double> run (Character c, double freq, double amp, double rate = fs, double asym = 0.0, int seconds = 1,
+                             AntiAlias mode = AntiAlias::adaa1)
     {
         AnalogSaturator s;
-        s.prepare (rate);
+        s.prepare (rate, mode);
         s.setAsymmetry (asym);
         const auto n = static_cast<size_t> (rate * seconds);
         std::vector<double> y (n);
@@ -255,9 +258,75 @@ TEST (AnalogSaturator, AntiAliasingLowersAliases)
 
 TEST (AnalogSaturator, SmallSignalsStayFlatToTheTop)
 {
+    for (const auto mode : { AntiAlias::off, AntiAlias::adaa1, AntiAlias::adaa2 })
+        for (const auto c : allCharacters)
+            for (const auto f : { 1000.0, 15000.0, 20000.0 })
+                EXPECT_NEAR (toneDb (run (c, f, 0.001, fs, 0.0, 1, mode), f, 24000), db (0.001), 0.05)
+                    << static_cast<int> (c) << " at " << f << " mode " << static_cast<int> (mode);
+}
+
+TEST (AnalogSaturator, SecondOrderLowersAliasesFurther)
+{
+    // The same loud 7 kHz tone at 48 kHz: the aliases at 13 kHz and 1 kHz
+    // drop from the bare curve to ADAA, and again to ADAA 2.
     for (const auto c : allCharacters)
-        for (const auto f : { 1000.0, 15000.0, 20000.0 })
-            EXPECT_NEAR (toneDb (run (c, f, 0.001), f, 24000), db (0.001), 0.05) << static_cast<int> (c) << " at " << f;
+    {
+        const auto off = run (c, 7000.0, 2.0, fs, 0.0, 1, AntiAlias::off);
+        const auto first = run (c, 7000.0, 2.0, fs, 0.0, 1, AntiAlias::adaa1);
+        const auto second = run (c, 7000.0, 2.0, fs, 0.0, 1, AntiAlias::adaa2);
+        for (const auto alias : { 13000.0, 1000.0 })
+        {
+            const auto a0 = toneDb (off, alias, 24000), a1 = toneDb (first, alias, 24000), a2 = toneDb (second, alias, 24000);
+            std::printf ("char %d alias %5.0f Hz: off %6.1f  adaa %6.1f  adaa2 %6.1f dB\n", static_cast<int> (c), alias, a0, a1, a2);
+            EXPECT_LT (a1, a0 - 6.0) << static_cast<int> (c) << " " << alias;
+            EXPECT_LT (a2, a1 - 3.0) << static_cast<int> (c) << " " << alias;
+        }
+    }
+}
+
+TEST (AnalogSaturator, EveryModeKeepsTheCharactersSound)
+{
+    // At 2x on a 1 kHz tone, aliasing is negligible: all three modes should
+    // give the same THD (the anti-aliasing must not change the colour).
+    for (const auto c : allCharacters)
+    {
+        constexpr double rate = 2.0 * fs;
+        auto thd = [&] (AntiAlias mode)
+        {
+            const auto y = run (c, 1000.0, 1.2, rate, 0.3, 1, mode);
+            double h = 0.0;
+            for (int k = 2; k <= 9; ++k)
+                h += std::pow (amplitude (toneDb (y, 1000.0 * k, 48000, rate)), 2.0);
+            return 100.0 * std::sqrt (h) / amplitude (toneDb (y, 1000.0, 48000, rate));
+        };
+        const auto t1 = thd (AntiAlias::adaa1);
+        EXPECT_NEAR (thd (AntiAlias::off), t1, 0.03 * t1 + 0.01) << static_cast<int> (c);
+        EXPECT_NEAR (thd (AntiAlias::adaa2), t1, 0.03 * t1 + 0.01) << static_cast<int> (c);
+    }
+}
+
+TEST (AnalogSaturator, SecondAntiderivativesMatchTheCurves)
+{
+    // ADAA 2 on a ramp is the curve itself (two samples late): checks
+    // F2 against f for every base curve, across the bias and drive range.
+    for (const auto c : allCharacters)
+    {
+        AnalogSaturator s, bare;
+        s.prepare (fs, AntiAlias::adaa2);
+        bare.prepare (fs, AntiAlias::off);
+        double worst = 0.0, previous = 0.0, older = 0.0;
+        // Steps of 0.03: past the Taylor fallbacks, so F2 itself is used.
+        for (int i = 0; i < 400; ++i)
+        {
+            const auto u = -6.0 + 12.0 * i / 400.0;
+            const auto y = s.process (u, c);
+            if (i > 60)   // after the envelope (and with it the bias) has settled
+                worst = std::max (worst, std::abs (y - older));
+            older = previous;
+            previous = bare.process (u, c);
+        }
+        EXPECT_LT (worst, 3.0e-3) << static_cast<int> (c);
+    }
 }
 
 TEST (AnalogSaturator, FastTanhIsAccurate)

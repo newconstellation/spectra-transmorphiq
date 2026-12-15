@@ -54,13 +54,14 @@ public:
     /** maxDelaySamples: room for the lookahead, at the processing rate.
         oversamplingFactor: processing rate / base rate (for the saturators'
         latency pad). */
-    void prepare (double processingRate, int maxDelaySamples = 0, int oversamplingFactor = 1)
+    void prepare (double processingRate, int maxDelaySamples = 0, int oversamplingFactor = 1,
+                  AnalogSaturator::AntiAlias antiAlias = AnalogSaturator::AntiAlias::adaa1)
     {
         rate = processingRate > 0.0 ? processingRate : 48000.0;
         for (int b = 0; b < numBands; ++b)
         {
             shapers[(size_t) b].prepare (rate, lowestFrequency (b), maxDelaySamples);
-            saturators[(size_t) b].prepare (rate, oversamplingFactor);
+            saturators[(size_t) b].prepare (rate, oversamplingFactor, antiAlias);
         }
         orderStep = 1.0 / std::max (1.0, orderFadeSeconds * rate);
         order = targetOrder;
