@@ -80,6 +80,10 @@ namespace
             { "neutral, no sat (2x)", neutral, {} },
             { "shaping + colour, 2x", [] (auto& p) { shaping (p); colour (p, 1); }, {} },
             { "shaping + colour, 4x", [] (auto& p) { shaping (p); colour (p, 2); }, {} },
+            { "shaping + colour, 1x, ADAA", [] (auto& p) { shaping (p); colour (p, 0); }, {} },
+            { "shaping + colour, 1x, ADAA 2", [] (auto& p) { shaping (p); colour (p, 0); set (p, "aa", 2.0f); }, {} },
+            { "shaping + colour, 2x, ADAA 2", [] (auto& p) { shaping (p); colour (p, 1); set (p, "aa", 2.0f); }, {} },
+            { "shaping + colour, 1x, Off", [] (auto& p) { shaping (p); colour (p, 0); set (p, "aa", 0.0f); }, {} },
             { "everything + lookahead, 4x", [] (auto& p) { shaping (p); colour (p, 2); set (p, "lookahead", 2.0f); set (p, "order", 1.0f); }, {} },
             { "automation sweeps", [] (auto& p) { shaping (p); colour (p, 1); },
               [] (auto& p, int block)

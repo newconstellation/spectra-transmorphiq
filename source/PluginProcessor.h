@@ -95,6 +95,7 @@ private:
     std::atomic<float>* width = nullptr;
     std::atomic<float>* mix = nullptr;
     std::atomic<float>* oversampling = nullptr;
+    std::atomic<float>* antiAliasParam = nullptr;
     std::array<std::atomic<float>*, 3> crossoverParams {};
     std::atomic<float>* link = nullptr;
     std::atomic<float>* lookahead = nullptr;
@@ -130,6 +131,7 @@ private:
     using OversamplerSet = std::array<std::unique_ptr<juce::dsp::Oversampling<float>>, 2>;
     std::array<OversamplerSet, 2> oversamplers;
     int oversamplingIndex = 0;  // 0 = 1x, 1 = 2x, 2 = 4x
+    int antiAliasIndex = 1;     // 0 = off, 1 = ADAA, 2 = ADAA 2
     int activeFilter = 0;       // the design in use (audio thread)
     bool lookaheadOn = false;
     std::atomic<int> oversamplingFilter { 0 };   // the design asked for (any thread)

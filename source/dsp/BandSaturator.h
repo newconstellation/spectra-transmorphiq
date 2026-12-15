@@ -38,6 +38,7 @@ class BandSaturator
 {
 public:
     using Character = AnalogSaturator::Character;
+    using AntiAlias = AnalogSaturator::AntiAlias;
     enum class Domain { leftRight = 0, midSide };
 
     struct Settings
@@ -60,14 +61,20 @@ public:
     /** Base-rate samples every band's path is delayed by. */
     static constexpr int latency (int factor) noexcept { return AnalogSaturator::LatencyPad::baseLatency (factor); }
 
-    void prepare (double processingRate, int oversamplingFactor) noexcept
+    void prepare (double processingRate, int oversamplingFactor, AntiAlias antiAlias = AntiAlias::adaa1) noexcept
     {
         rate = processingRate > 0.0 ? processingRate : 48000.0;
         for (auto& inst : instances)
+        {
             for (auto& s : inst.sat)
-                s.prepare (rate);
+                s.prepare (rate, antiAlias);
+            for (auto& c : inst.clean)
+                c.setMode (antiAlias);
+        }
+        for (auto& c : clean)
+            c.setMode (antiAlias);
         for (auto& p : pads)
-            p.setOversamplingFactor (oversamplingFactor);
+            p.setOversamplingFactor (oversamplingFactor, antiAlias);
         smoothing = std::exp (-1.0 / (smoothingSeconds * rate));
         autoGainCoefficient = std::exp (-1.0 / (autoGainSeconds * rate));
         projectionCoefficient = std::exp (-1.0 / (projectionSeconds * rate));
@@ -229,7 +236,7 @@ private:
         Character character = Character::tape;
         Domain domain = Domain::leftRight;
         std::array<AnalogSaturator, 2> sat;
-        std::array<AnalogSaturator::HalfSampleDelay, 2> clean;
+        std::array<AnalogSaturator::CleanDelay, 2> clean;
     };
 
     struct DcBlock { double x1 = 0.0, y1 = 0.0; };
@@ -319,7 +326,7 @@ private:
     double incoming = 1.0;   // weight of the active instance while a change fades in
     bool idle = false;
 
-    std::array<AnalogSaturator::HalfSampleDelay, 2> clean;
+    std::array<AnalogSaturator::CleanDelay, 2> clean;
     std::array<AnalogSaturator::LatencyPad, 2> pads;
     std::array<DcBlock, 2> dcBlock {};
     std::array<Projection, 2> projection {};

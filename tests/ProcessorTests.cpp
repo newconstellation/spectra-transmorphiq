@@ -94,11 +94,11 @@ TEST_F (ProcessorTest, HasTheFullParameterSet)
             EXPECT_NE (processor.apvts.getParameter (tmq::bandParamId (b, suffix)), nullptr) << b << " " << suffix;
 
     for (auto* id : { "in_gain", "xo1", "xo2", "xo3", "order", "link", "lookahead", "autogain",
-                      "drive_all", "mix", "out_gain", "width", "os", "bypass" })
+                      "drive_all", "mix", "out_gain", "width", "os", "aa", "bypass" })
         EXPECT_NE (processor.apvts.getParameter (id), nullptr) << id;
 
     EXPECT_EQ (processor.apvts.getParameter ("b1_drive")->getParameterID(), "b1_drive");
-    EXPECT_EQ (processor.getParameters().size(), 4 * 13 + 14);
+    EXPECT_EQ (processor.getParameters().size(), 4 * 13 + 15);
 }
 
 TEST_F (ProcessorTest, DefaultsMatchThePlan)
@@ -108,6 +108,7 @@ TEST_F (ProcessorTest, DefaultsMatchThePlan)
     EXPECT_NEAR (valueOf (processor, "xo3"), 6000.0f, 0.01f);
     EXPECT_FLOAT_EQ (valueOf (processor, "order"), 0.0f);          // Transient > Saturation
     EXPECT_FLOAT_EQ (valueOf (processor, "os"), 1.0f);             // 2x
+    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 1.0f);             // first-order ADAA
     EXPECT_FLOAT_EQ (valueOf (processor, "autogain"), 1.0f);
     EXPECT_FLOAT_EQ (valueOf (processor, "link"), 1.0f);
     for (int b = 0; b < tmq::numBands; ++b)
@@ -154,6 +155,7 @@ TEST_F (ProcessorTest, BipolarAmountsAreExactlyZeroAtTheirDefault)
 TEST_F (ProcessorTest, OversamplingIsNotAutomatable)
 {
     EXPECT_FALSE (processor.apvts.getParameter ("os")->isAutomatable());
+    EXPECT_FALSE (processor.apvts.getParameter ("aa")->isAutomatable());
     EXPECT_TRUE (processor.apvts.getParameter ("b1_atk")->isAutomatable());
 }
 
@@ -173,6 +175,23 @@ TEST_F (ProcessorTest, NeutralIsFlatAtOneTimesWithOnlyTheSaturatorsLatency)
         const auto [m, s] = measureMidSide (processor, f, 1.0f, 0.3f);
         EXPECT_NEAR (m, 0.0, 0.01) << f;
         EXPECT_NEAR (s, 0.0, 0.01) << f;
+    }
+}
+
+TEST_F (ProcessorTest, AntiAliasModesKeepTheLatency)
+{
+    for (auto os : { 0.0f, 1.0f, 2.0f })
+    {
+        setParam (processor, "os", os);
+        setParam (processor, "aa", 1.0f);
+        processor.prepareToPlay (fs, blockSize);
+        const auto latency = processor.getLatencySamples();
+        for (auto aa : { 0.0f, 2.0f })
+        {
+            setParam (processor, "aa", aa);
+            processor.prepareToPlay (fs, blockSize);
+            EXPECT_EQ (processor.getLatencySamples(), latency) << "os " << os << " aa " << aa;
+        }
     }
 }
 
@@ -197,8 +216,10 @@ TEST_F (ProcessorTest, MixStaysTimeAlignedWithTheDryPath)
 {
     // Half wet, half dry: out of time, the two would comb at high frequencies.
     setParam (processor, "mix", 50.0f);
+    for (auto aa : { 0.0f, 1.0f, 2.0f })
     for (auto os : { 0.0f, 1.0f, 2.0f })
     {
+        setParam (processor, "aa", aa);
         setParam (processor, "os", os);
         for (double f : { 300.0, 5000.0, 15000.0 })
             EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.25) << "os " << os << " f " << f;
@@ -221,8 +242,10 @@ TEST_F (ProcessorTest, MixBlendsInPhaseAtTheCrossovers)
     // frequencies the two must not cancel. With dry out of phase (the
     // crossover's allpass is -180 degrees at each crossover) this would null.
     setParam (processor, "mix", 50.0f);
+    for (auto aa : { 0.0f, 1.0f, 2.0f })
     for (auto os : { 0.0f, 1.0f, 2.0f })
     {
+        setParam (processor, "aa", aa);
         setParam (processor, "os", os);
         for (double f : { 120.0, 1000.0, 6000.0 })
             EXPECT_NEAR (measureMidSide (processor, f, 1.0f, 0.5f).first, 0.0, 0.25) << "os " << os << " f " << f;
@@ -459,8 +482,10 @@ TEST_F (ProcessorTest, MixStaysInPhaseWithTheSaturatorsAtEveryFactor)
     // (Oversampled, the base-rate crossover allpass on the dry side already
     // differs a little from the bands' near 20 kHz: that is the crossover's.)
     setParam (processor, "mix", 50.0f);
+    for (auto aa : { 0.0f, 1.0f, 2.0f })
     for (auto os : { 0.0f, 1.0f, 2.0f })
     {
+        setParam (processor, "aa", aa);
         setParam (processor, "os", os);
         for (double f : { 1000.0, 10000.0, 15000.0, 18000.0 })
         {
@@ -471,10 +496,10 @@ TEST_F (ProcessorTest, MixStaysInPhaseWithTheSaturatorsAtEveryFactor)
                 return measureMidSide (processor, f, 0.01f, 0.005f).first;
             };
             const auto clean = withSatMix (0.0f), saturated = withSatMix (100.0f);
-            EXPECT_NEAR (saturated, clean, 0.02) << "os " << os << " f " << f;
+            EXPECT_NEAR (saturated, clean, 0.02) << "aa " << aa << " os " << os << " f " << f;
             if (os < 0.5f)
             {
-                EXPECT_NEAR (saturated, 0.0, 0.02) << "f " << f;
+                EXPECT_NEAR (saturated, 0.0, 0.02) << "aa " << aa << " f " << f;
             }
         }
     }
