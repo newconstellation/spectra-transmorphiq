@@ -438,6 +438,9 @@ void Panel::addSwitch (const char* rawId, juce::Rectangle<float> bounds, int cou
         bounds = bounds.withWidth (w).withX (isChar ? inner.getX() : inner.getRight() - w);
     }
 
+    if (id == "focus")
+        bounds = bounds.translated (8.0f, 0.0f);   // room after the Character Scope title
+
     auto* s = switches.add (new Switch (labels, widths, style));
     addAndMakeVisible (s);
     s->setBounds (bounds.toNearestInt());
