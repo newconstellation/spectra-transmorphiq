@@ -207,3 +207,13 @@ One PR each, green on macOS CI (build, ctest, auval, pluginval):
 Skeleton (with this spec and the prototype) → Crossover → Transient shaper →
 Saturation → HTML mockup → Editor → CPU → Mac build and install → signed
 installer → demo. Transient-driven saturation follows the initial build.
+
+## Editor (v0.1.0)
+
+Built from the approved HTML mockup (`tools/measure_layout.js` measures it in Chromium, `tools/gen_layout.py` writes `source/ui/LayoutData.h`), drawn at 1280 x 866 and scaled (half to 1.5x, fixed aspect).
+
+- **Display**: the output spectrum (FFT of the mono sum, +3 dB/oct tilt) split into the four band regions. Each region scrolls 1.25 s of its band's real transient gain: the engine keeps, per band and channel, the gain furthest from 0 over each 2 ms step (`BandEngine::TraceFrame`), and the processor hands them to the editor in a lock-free ring (`traceValue`). Drag a crossover line or a region (both edges), Shift for fine, double-click a line to reset.
+- **Gain meters**: the largest gain over the last 60 ms from the same trace; Mid and Side side by side in M|S.
+- **Character Scope**: the focused band's live peak where it enters the saturator (`takeSaturatorInputPeak`, before the drive). The curve and the H2..H9 bars come from running a real `AnalogSaturator` (character, drive + Drive All, asymmetry; no anti-aliasing) on a sine at the band's centre frequency and live level until its followers settle, so Tube's level-dependent bias, Tape's loop and Iron's lows-first core show as they sound. Recomputed only when the settings change or the level moves by 0.25 dB.
+- **Anti-alias**: shown as a tag beside the Oversample switch; it and the oversampling filter are set from the menu (click the tag, or right-click Oversample). Anti-alias is a session setting like Oversampling: presets and A/B leave it alone.
+- **Factory presets**: the mockup's seven (Drums: Punch & Glue, Kick Snap, Fat Snare, Room Tamer; Mix Bus: Gentle Colour; Master: Open Transients; Utility: Init). A new instance still starts at Init.

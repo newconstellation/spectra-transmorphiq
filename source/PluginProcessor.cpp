@@ -327,6 +327,7 @@ void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         storePeak (inputPeaks[1], stereo ? inPeakR : inPeakL);
 
         processWet (left, right, n);
+        collectTelemetry();
 
         // Width and decode back to L/R.
         if (stereo)
@@ -389,6 +390,7 @@ void TransmorphiqProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         }
         storePeak (outputPeaks[0], outPeakL);
         storePeak (outputPeaks[1], stereo ? outPeakR : outPeakL);
+        pushAnalyzer (left, right, n);
     }
 
     for (int b = 0; b < numBands; ++b)
@@ -413,6 +415,46 @@ void TransmorphiqProcessor::processWet (float* mid, float* side, int numSamples)
     engine.process (up.getChannelPointer (0), up.getNumChannels() > 1 ? up.getChannelPointer (1) : nullptr,
                     static_cast<int> (up.getNumSamples()));
     os.processSamplesDown (block);
+}
+
+void TransmorphiqProcessor::collectTelemetry() noexcept
+{
+    const dsp::BandEngine::TraceFrame* frames = nullptr;
+    const auto count = engine.takeTraceFrames (frames);
+    auto pos = traceWrite.load (std::memory_order_relaxed);
+    for (int f = 0; f < count; ++f, ++pos)
+        for (int b = 0; b < numBands; ++b)
+            for (int ch = 0; ch < 2; ++ch)
+                trace[(size_t) (((b * 2 + ch) * traceLength) + (pos & (traceLength - 1)))]
+                    .store (frames[f].db[(size_t) b][(size_t) ch], std::memory_order_relaxed);
+    traceWrite.store (pos, std::memory_order_release);
+
+    for (int b = 0; b < numBands; ++b)
+        storePeak (saturatorPeaks[(size_t) b], engine.takeSaturatorInputPeak (b));
+}
+
+void TransmorphiqProcessor::pushAnalyzer (const float* left, const float* right, int numSamples) noexcept
+{
+    // Drop samples when the editor isn't reading: the FIFO never blocks or allocates.
+    const auto scope = analyzerFifo.write (juce::jmin (numSamples, analyzerFifo.getFreeSpace()));
+    auto write = [&] (int start, int size, int offset)
+    {
+        for (int i = 0; i < size; ++i)
+        {
+            const auto s = offset + i;
+            analyzerData[static_cast<size_t> (start + i)] = right != nullptr ? 0.5f * (left[s] + right[s]) : left[s];
+        }
+    };
+    write (scope.startIndex1, scope.blockSize1, 0);
+    write (scope.startIndex2, scope.blockSize2, scope.blockSize1);
+}
+
+int TransmorphiqProcessor::readAnalyzer (float* dest, int maxSamples) noexcept
+{
+    const auto scope = analyzerFifo.read (juce::jmin (maxSamples, analyzerFifo.getNumReady()));
+    std::copy_n (analyzerData.data() + scope.startIndex1, scope.blockSize1, dest);
+    std::copy_n (analyzerData.data() + scope.startIndex2, scope.blockSize2, dest + scope.blockSize1);
+    return scope.blockSize1 + scope.blockSize2;
 }
 
 void TransmorphiqProcessor::resetProcessingPath() noexcept
@@ -462,6 +504,16 @@ void TransmorphiqProcessor::processBypassed (juce::AudioBuffer<float>& buffer, i
     const auto outL = peakOf (buffer.getReadPointer (0), numSamples);
     storePeak (outputPeaks[0], outL);
     storePeak (outputPeaks[1], numChannels > 1 ? peakOf (buffer.getReadPointer (1), numSamples) : outL);
+    pushAnalyzer (buffer.getReadPointer (0), numChannels > 1 ? buffer.getReadPointer (1) : nullptr, numSamples);
+
+    // The gain trace keeps scrolling (at 0 dB) while bypassed.
+    bypassTraceSamples += numSamples;
+    const auto hop = juce::jmax (1, juce::roundToInt (traceStepSeconds * currentSampleRate));
+    auto pos = traceWrite.load (std::memory_order_relaxed);
+    for (; bypassTraceSamples >= hop; bypassTraceSamples -= hop, ++pos)
+        for (int i = 0; i < numBands * 2; ++i)
+            trace[(size_t) (i * traceLength + (pos & (traceLength - 1)))].store (0.0f, std::memory_order_relaxed);
+    traceWrite.store (pos, std::memory_order_release);
 }
 
 juce::AudioProcessorEditor* TransmorphiqProcessor::createEditor()
