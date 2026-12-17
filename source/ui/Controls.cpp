@@ -230,8 +230,10 @@ void Knob::paintRing (juce::Graphics& g, juce::Rectangle<float> k, float t) cons
         g.setColour (style.onCopper || style.ring == Ring::copper || style.ring == Ring::copperBi ? juce::Colour (0x99ffecd6) : colours::inkDim);
         for (auto v : style.scale)
         {
-            const auto a = angleFor (main->param.convertTo0to1 (v));
-            const auto p = onCircle (c, R + 9.0f, a);
+            const auto t = main->param.convertTo0to1 (v);
+            auto p = onCircle (c, R + 9.0f, angleFor (t));
+            if (t < 0.02f || t > 0.98f)
+                p.y -= 3.0f;   // the end marks sit clear of the readout below
             const auto text = style.scaleFormat ? style.scaleFormat (v) : juce::String (v);
             g.drawText (text, juce::Rectangle<float> (30.0f, 10.0f).withCentre (p), juce::Justification::centred, false);
         }

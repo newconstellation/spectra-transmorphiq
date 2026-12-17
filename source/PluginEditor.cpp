@@ -2,6 +2,8 @@
 #include "ui/LayoutData.h"
 #include "ui/Theme.h"
 
+#include <numeric>
+
 namespace tmq
 {
 
@@ -424,6 +426,20 @@ void Panel::addSwitch (const char* rawId, juce::Rectangle<float> bounds, int cou
     else if (id == ids::autoGain)            { labels = { "Auto-gain" }; bind = Bind::toggle; }
     else if (id == "focus")                  { labels = { "LO", "LM", "HM", "HI" }; bind = Bind::focus; }
     else { jassertfalse; return; }
+
+    // The mockup's Character + Blend row is a few pixels wider than the
+    // plate: narrow the buttons so the row sits inside it (8 px margins).
+    if (band >= 0 && (suffix == ids::character || suffix == ids::blend))
+    {
+        const auto inner = L::find ("plate:" + juce::String (band + 1)).reduced (8.0f, 0.0f);
+        const bool isChar = suffix == ids::character;
+        widths = isChar ? std::vector<float> { 40.0f, 40.0f, 40.0f, 38.0f } : std::vector<float> { 37.0f, 38.0f };
+        const auto w = std::accumulate (widths.begin(), widths.end(), 0.0f) - (float) (widths.size() - 1);
+        bounds = bounds.withWidth (w).withX (isChar ? inner.getX() : inner.getRight() - w);
+    }
+
+    if (id == "focus")
+        bounds = bounds.translated (8.0f, 0.0f);   // room after the Character Scope title
 
     auto* s = switches.add (new Switch (labels, widths, style));
     addAndMakeVisible (s);

@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
+#include "ui/LayoutData.h"
 
 #include <gtest/gtest.h>
 
@@ -710,6 +711,30 @@ TEST_F (ProcessorTest, EditorShowsTheSessionSettings)
     setParam (processor, "aa", 1.0f);
     panel->tick();
     EXPECT_EQ (aa->getText(), "ADAA");
+}
+
+TEST_F (ProcessorTest, PlateButtonsStayInsideThePlates)
+{
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    int checked = 0;
+    std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
+    {
+        for (auto* child : c.getChildren())
+        {
+            if (auto* s = dynamic_cast<tmq::ui::Switch*> (child))
+                if (s->getTitle() == "Tape/Tube/Iron/Clip" || s->getTitle() == "Par/Harm")
+                {
+                    bool inside = false;
+                    for (int b = 1; b <= 4; ++b)
+                        inside = inside || tmq::ui::layout::find ("plate:" + juce::String (b)).contains (s->getBounds().toFloat());
+                    EXPECT_TRUE (inside) << s->getTitle() << " at " << s->getBounds().toString();
+                    ++checked;
+                }
+            walk (*child);
+        }
+    };
+    walk (*editor);
+    EXPECT_EQ (checked, 8);
 }
 
 TEST_F (ProcessorTest, FactoryPresetsLoad)
