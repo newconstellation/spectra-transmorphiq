@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SPECTRA_TRANSMORPHIQ VERSION 0.0.9 LANGUAGES C CXX)
+project(SPECTRA_TRANSMORPHIQ VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,7 +69,8 @@ if(SH_BUILD_PLUGIN)
         source/Parameters.cpp
         source/PresetManager.cpp
         source/ui/Theme.cpp
-        source/ui/Controls.cpp)
+        source/ui/Controls.cpp
+        source/ui/Displays.cpp)
 
     # Fonts from the SPECTRA mockups, under the SIL Open Font License (resources/fonts/OFL-*.txt).
     juce_add_binary_data(tm_assets SOURCES

@@ -51,6 +51,7 @@ void drawSpaced (juce::Graphics& g, const juce::String& text, juce::Rectangle<fl
 
 juce::String formatHz (double v)
 {
+    v = std::round (v);   // 999.99 reads "1k", not "1000"
     if (v >= 1000.0)
     {
         auto s = juce::String (v / 1000.0, v >= 10000.0 ? 1 : 2);

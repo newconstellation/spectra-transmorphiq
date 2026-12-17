@@ -67,6 +67,8 @@ public:
         order = targetOrder;
         orderGain = 1.0;
         gainCoefficient = std::exp (-1.0 / (gainSmoothingSeconds * rate));
+        traceHop = std::max (1, (int) std::lround (traceSeconds * rate));
+        clearTelemetry();
         smoother.prepare (rate, crossovers);
         smoother.snap();
         smoother.next (coefficients);
@@ -139,6 +141,41 @@ public:
         updateGainTargets();
     }
 
+    // ---- Telemetry for the editor (read by the caller after process()) ----
+
+    /** One step of the gain trace: per band and channel (0 = Mid, 1 = Side),
+        the transient gain in dB furthest from 0 over the step. */
+    struct TraceFrame { std::array<std::array<float, 2>, numBands> db {}; };
+    static constexpr double traceSeconds = 0.002;
+    static constexpr int maxTraceFrames = 256;
+
+    /** The trace frames completed since the last call; resets the list. */
+    int takeTraceFrames (const TraceFrame*& frames) noexcept
+    {
+        frames = traceFrames.data();
+        const auto n = numTraceFrames;
+        numTraceFrames = 0;
+        return n;
+    }
+
+    /** Peak level of a band's signal where it enters the saturator (before
+        the drive), since the last call: max(|L|, |R|) for a Stereo band,
+        the larger of the processed channels otherwise. Linear. */
+    float takeSaturatorInputPeak (int band) noexcept
+    {
+        const auto p = saturatorPeak[(size_t) band];
+        saturatorPeak[(size_t) band] = 0.0f;
+        return p;
+    }
+
+    void clearTelemetry() noexcept
+    {
+        numTraceFrames = 0;
+        traceCount = 0;
+        traceHold = {};
+        saturatorPeak = {};
+    }
+
     /** In place on Mid and Side (side may be null for mono). */
     void process (float* mid, float* side, int numSamples) noexcept
     {
@@ -159,16 +196,37 @@ public:
                 auto bandMid = static_cast<float> (split[b][0]);
                 auto bandSide = side != nullptr ? static_cast<float> (split[b][1]) : 0.0f;
                 if (saturationFirst)
+                {
+                    notePeak (b, bandMid, bandSide);
                     saturators[b].process (bandMid, bandSide);
+                }
                 shapers[b].process (bandMid, bandSide);
                 if (! saturationFirst)
+                {
+                    notePeak (b, bandMid, bandSide);
                     saturators[b].process (bandMid, bandSide);
+                }
+                for (size_t ch = 0; ch < 2; ++ch)
+                {
+                    const auto db = static_cast<float> (shapers[b].getGainDb ((int) ch));
+                    auto& hold = traceHold.db[b][ch];
+                    if (std::abs (db) > std::abs (hold))
+                        hold = db;
+                }
                 m += gains[b][0] * bandMid;
                 s += gains[b][1] * bandSide;
             }
             mid[i] = static_cast<float> (orderGain * m);
             if (side != nullptr)
                 side[i] = static_cast<float> (orderGain * s);
+
+            if (++traceCount >= traceHop)
+            {
+                traceCount = 0;
+                if (numTraceFrames < maxTraceFrames)
+                    traceFrames[(size_t) numTraceFrames++] = traceHold;
+                traceHold = {};
+            }
         }
     }
 
@@ -182,6 +240,16 @@ private:
     double lowestFrequency (int band) const noexcept
     {
         return band == 0 ? lowestBandHz : crossovers.hz[(size_t) band - 1];
+    }
+
+    void notePeak (size_t b, float m, float s) noexcept
+    {
+        const auto mode = settings[b].mode;
+        const auto level = mode == Mode::stereo ? std::abs (m) + std::abs (s)          // max(|M + S|, |M - S|)
+                         : mode == Mode::mid ? std::abs (m)
+                         : mode == Mode::side ? std::abs (s)
+                                              : std::max (std::abs (m), std::abs (s));
+        saturatorPeak[b] = std::max (saturatorPeak[b], level);
     }
 
     static bool appliesTo (Mode mode, int channel) noexcept
@@ -243,6 +311,11 @@ private:
     std::array<BandSettings, numBands> settings {};
     std::array<std::array<double, 2>, numBands> gains {}, targets {};
     int solo = -1;
+
+    std::array<TraceFrame, maxTraceFrames> traceFrames {};
+    TraceFrame traceHold {};
+    int numTraceFrames = 0, traceCount = 0, traceHop = 96;
+    std::array<float, numBands> saturatorPeak {};
 };
 
 } // namespace tmq::dsp

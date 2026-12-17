@@ -1,4 +1,7 @@
 #include "PresetManager.h"
+
+#include <deque>
+#include <string>
 #include "Parameters.h"
 
 namespace tmq
@@ -11,13 +14,34 @@ namespace
 
     bool isSessionSetting (const juce::String& id)
     {
-        return id == ids::bypass || id == ids::oversampling;
+        // Like oversampling, the anti-aliasing mode is a session setting.
+        return id == ids::bypass || id == ids::oversampling || id == ids::antiAlias;
     }
 
     using Overrides = std::vector<std::pair<const char*, float>>;
 
-    // Factory presets are changes from the parameter defaults ("Init"). The
-    // sound-design presets arrive once the crossover, shaper and saturator do.
+    // Factory presets are changes from the parameter defaults ("Init"), as
+    // drawn on the approved mockup.
+    Overrides band (const char* prefix, std::initializer_list<std::pair<const char*, float>> values)
+    {
+        static std::deque<std::string> names;   // keeps the joined IDs alive (a deque never moves them)
+        Overrides o;
+        for (const auto& [suffix, v] : values)
+        {
+            names.push_back (std::string (prefix) + "_" + suffix);
+            o.push_back ({ nullptr, v });
+            o.back().first = names.back().c_str();
+        }
+        return o;
+    }
+
+    Overrides join (std::initializer_list<Overrides> parts)
+    {
+        Overrides o;
+        for (const auto& p : parts)
+            o.insert (o.end(), p.begin(), p.end());
+        return o;
+    }
 }
 
 PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state)
@@ -28,7 +52,50 @@ PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state)
             if (! isSessionSetting (ranged->getParameterID()))
                 params.push_back (ranged);
 
+    const Overrides punchAndGlue = join ({
+        band ("b1", { { "atk", 35 }, { "sus", -20 }, { "satk", 35 }, { "ssus", -20 }, { "drive", -2 }, { "char", 0 }, { "asym", 20 } }),
+        band ("b2", { { "atk", 20 }, { "sus", -10 }, { "satk", 20 }, { "ssus", -10 }, { "drive", -6 }, { "char", 1 }, { "satmix", 70 }, { "asym", 40 } }),
+        band ("b3", { { "mode", 3 }, { "atk", 30 }, { "sus", 0 }, { "satk", 10 }, { "ssus", 25 }, { "speed", 0.8f }, { "drive", -10 }, { "char", 2 }, { "satmix", 60 } }),
+        band ("b4", { { "atk", 15 }, { "sus", -30 }, { "satk", 15 }, { "ssus", -30 }, { "speed", 0.6f }, { "trim", 0.5f }, { "drive", -14 }, { "char", 3 }, { "blend", 1 }, { "satmix", 40 } }),
+    });
+    const Overrides kickSnap = join ({
+        Overrides { { ids::crossover1, 90 }, { ids::crossover2, 700 } },
+        band ("b1", { { "atk", 55 }, { "sus", -35 }, { "speed", 1.3f }, { "drive", 0 }, { "char", 2 }, { "asym", 30 } }),
+        band ("b2", { { "atk", 40 }, { "sus", -25 }, { "drive", -8 } }),
+        band ("b3", { { "atk", 20 } }),
+    });
+    const Overrides fatSnare = join ({
+        Overrides { { ids::crossover2, 900 }, { ids::crossover3, 5000 } },
+        band ("b2", { { "atk", 30 }, { "sus", 45 }, { "drive", 2 }, { "char", 1 }, { "asym", 50 } }),
+        band ("b3", { { "atk", 45 }, { "sus", 20 }, { "drive", -4 }, { "char", 0 } }),
+    });
+    const Overrides roomTamer = join ({
+        band ("b1", { { "sus", -40 } }),
+        band ("b2", { { "sus", -50 }, { "drive", -10 } }),
+        band ("b3", { { "sus", -45 }, { "mode", 2 } }),
+        band ("b4", { { "sus", -35 }, { "mode", 2 } }),
+    });
+    const Overrides gentleColour = join ({
+        band ("b1", { { "drive", -4 }, { "char", 0 }, { "asym", 15 }, { "atk", 10 } }),
+        band ("b2", { { "drive", -6 }, { "char", 1 }, { "asym", 35 } }),
+        band ("b3", { { "drive", -8 }, { "char", 0 }, { "atk", 10 } }),
+        band ("b4", { { "drive", -12 }, { "char", 3 }, { "blend", 1 }, { "satmix", 35 } }),
+    });
+    const Overrides openTransients = join ({
+        Overrides { { ids::mix, 70 }, { ids::lookahead, 1.5f } },
+        band ("b1", { { "atk", 12 } }),
+        band ("b2", { { "atk", 8 } }),
+        band ("b3", { { "atk", 15 }, { "mode", 1 } }),
+        band ("b4", { { "atk", 12 }, { "sus", -8 }, { "drive", -14 }, { "char", 3 }, { "satmix", 25 } }),
+    });
+
     factory = {
+        { "Punch & Glue", "Drums", fromOverrides (punchAndGlue) },
+        { "Kick Snap", "Drums", fromOverrides (kickSnap) },
+        { "Fat Snare", "Drums", fromOverrides (fatSnare) },
+        { "Room Tamer", "Drums", fromOverrides (roomTamer) },
+        { "Gentle Colour", "Mix Bus", fromOverrides (gentleColour) },
+        { "Open Transients", "Master", fromOverrides (openTransients) },
         { "Init", "Utility", fromOverrides ({}) },
     };
 

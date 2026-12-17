@@ -1,3 +1,4 @@
+#include "PluginEditor.h"
 #include "PluginProcessor.h"
 
 #include <gtest/gtest.h>
@@ -625,11 +626,50 @@ TEST_F (ProcessorTest, ABKeepsTwoSettings)
 
 TEST_F (ProcessorTest, EditorOpensAndRenders)
 {
+    for (const auto& preset : processor.presets.getPresets())
+        if (preset.name == "Punch & Glue")
+            processor.presets.load (preset);
     processor.prepareToPlay (fs, blockSize);
     std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
     ASSERT_NE (editor, nullptr);
+    editor->setSize (1280, 866);
+
+    // A drum-like loop through the processor, with the editor's timer ticking,
+    // so the snapshot shows live traces, meters, analyzer and scope.
+    tmq::ui::Panel* panel = nullptr;
+    for (auto* c : editor->getChildren())
+        if (auto* p = dynamic_cast<tmq::ui::Panel*> (c))
+            panel = p;
+    ASSERT_NE (panel, nullptr);
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+    juce::Random random (1);
+    const int perTick = (int) (fs / 30.0);
+    int sinceTick = 0;
+    for (int b = 0; b < (int) (1.6 * fs) / blockSize; ++b)
+    {
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const auto n = b * blockSize + i;
+            const auto beat = n % (int) (0.25 * fs);
+            const auto kick = std::exp (-beat / (0.06 * fs)) * std::sin (2.0 * std::numbers::pi * (55.0 + 80.0 * std::exp (-beat / (0.01 * fs))) * beat / fs);
+            const auto hat = std::exp (-(n % (int) (0.125 * fs)) / (0.01 * fs)) * (random.nextFloat() * 2.0 - 1.0);
+            const auto snare = (n / (int) (0.25 * fs)) % 2 == 1 ? std::exp (-beat / (0.05 * fs)) * (0.6 * (random.nextFloat() * 2.0 - 1.0) + 0.5 * std::sin (2.0 * std::numbers::pi * 190.0 * beat / fs)) : 0.0;
+            const auto x = (float) (0.5 * kick + 0.12 * hat + 0.3 * snare);
+            buffer.setSample (0, i, x);
+            buffer.setSample (1, i, (float) (x * 0.9 + 0.02 * (random.nextFloat() - 0.5)));
+        }
+        processor.processBlock (buffer, midi);
+        sinceTick += blockSize;
+        if (sinceTick >= perTick)
+        {
+            sinceTick -= perTick;
+            panel->tick();
+        }
+    }
+
     auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
-    EXPECT_GT (image.getWidth(), 0);
+    EXPECT_EQ (image.getWidth(), 1280);
 
     // Set SH_SNAPSHOT=/path/to/file.png to look at the result.
     if (auto path = juce::SystemStats::getEnvironmentVariable ("SH_SNAPSHOT", {}); path.isNotEmpty())
@@ -643,27 +683,111 @@ TEST_F (ProcessorTest, EditorOpensAndRenders)
 
 TEST_F (ProcessorTest, EditorShowsTheSessionSettings)
 {
-    // Oversampling and Anti-alias are not automatable, so the generic list
-    // leaves them out: the header carries them as menus.
+    // Oversampling is a switch in the header; the anti-aliasing mode shows
+    // beside it (and is set from its menu).
     std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
-    std::map<juce::String, juce::ComboBox*> boxes;
+    tmq::ui::Switch* os = nullptr;
+    tmq::ui::MenuTag* aa = nullptr;
+    tmq::ui::Panel* panel = nullptr;
     std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
     {
         for (auto* child : c.getChildren())
         {
-            if (auto* box = dynamic_cast<juce::ComboBox*> (child); box != nullptr && box->getNumItems() == 3)
-                boxes[box->getItemText (0)] = box;
+            if (auto* s = dynamic_cast<tmq::ui::Switch*> (child); s != nullptr && s->getTitle() == "1x/2x/4x")
+                os = s;
+            if (auto* t = dynamic_cast<tmq::ui::MenuTag*> (child))
+                aa = t;
+            if (auto* p = dynamic_cast<tmq::ui::Panel*> (child))
+                panel = p;
             walk (*child);
         }
     };
     walk (*editor);
-    ASSERT_TRUE (boxes.count ("Off") && boxes.count ("1x"));
-    EXPECT_EQ (boxes["Off"]->getText(), "ADAA 2");
-    EXPECT_EQ (boxes["1x"]->getText(), "2x");
-    boxes["Off"]->setSelectedItemIndex (1, juce::sendNotificationSync);
-    boxes["1x"]->setSelectedItemIndex (0, juce::sendNotificationSync);
-    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 1.0f);
-    EXPECT_FLOAT_EQ (valueOf (processor, "os"), 0.0f);
+    ASSERT_NE (os, nullptr);
+    ASSERT_NE (aa, nullptr);
+    ASSERT_NE (panel, nullptr);
+    EXPECT_EQ (aa->getText(), "ADAA2");
+    setParam (processor, "aa", 1.0f);
+    panel->tick();
+    EXPECT_EQ (aa->getText(), "ADAA");
+}
+
+TEST_F (ProcessorTest, FactoryPresetsLoad)
+{
+    auto& presets = processor.presets;
+    juce::StringArray names;
+    for (const auto& p : presets.getPresets())
+        if (! p.user)
+            names.add (p.name);
+    EXPECT_EQ (names, juce::StringArray ({ "Punch & Glue", "Kick Snap", "Fat Snare", "Room Tamer", "Gentle Colour", "Open Transients", "Init" }));
+    for (const auto& p : presets.getPresets())
+        if (p.name == "Punch & Glue")
+            presets.load (p);
+    EXPECT_NEAR (valueOf (processor, "b3_mode"), 3.0f, 1e-3f);
+    EXPECT_NEAR (valueOf (processor, "b2_asym"), 40.0f, 1e-3f);
+    EXPECT_NEAR (valueOf (processor, "b4_speed"), 0.6f, 1e-3f);
+    EXPECT_FALSE (presets.isModified());
+
+    // The anti-aliasing mode is a session setting: a preset leaves it alone.
+    setParam (processor, "aa", 0.0f);
+    for (const auto& p : presets.getPresets())
+        if (p.name == "Init")
+            presets.load (p);
+    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 0.0f);
+}
+
+TEST_F (ProcessorTest, EditorShowsLiveTelemetry)
+{
+    // A hit on the low band: the trace records a transient lift, the
+    // saturator input peak and the analyzer both see signal.
+    setParam (processor, "b1_atk", 80.0f);
+    processor.prepareToPlay (fs, blockSize);
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+    const auto start = processor.traceWritePosition();
+    float maxGain = 0.0f, peak = 0.0f;
+    std::vector<float> analyzer (16384);
+    int analysed = 0;
+    for (int b = 0; b < 40; ++b)
+    {
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const auto n = b * blockSize + i;
+            const auto env = n % 12000 < 4000 ? std::exp (-(n % 12000) / 800.0) : 0.0;
+            const auto x = (float) (0.5 * env * std::sin (2.0 * std::numbers::pi * 60.0 * n / fs));
+            buffer.setSample (0, i, x);
+            buffer.setSample (1, i, x);
+        }
+        processor.processBlock (buffer, midi);
+        peak = std::max (peak, processor.takeSaturatorInputPeak (0));
+        analysed += processor.readAnalyzer (analyzer.data(), (int) analyzer.size());
+    }
+    const auto end = processor.traceWritePosition();
+    EXPECT_NEAR (end - start, 40 * blockSize / (fs * 0.002), 2.0);
+    for (int p = std::max (start, end - tmq::TransmorphiqProcessor::traceLength); p < end; ++p)
+        maxGain = std::max (maxGain, processor.traceValue (0, 0, p));
+    EXPECT_GT (maxGain, 3.0f);
+    EXPECT_GT (peak, 0.2f);
+    EXPECT_EQ (analysed, 40 * blockSize);
+}
+
+TEST_F (ProcessorTest, CharacterScopeShowsTheRealCurve)
+{
+    using Scope = tmq::ui::CharacterScope;
+    // Quiet: no harmonics to speak of. Driven Tube: a strong 2nd, more with
+    // level; Clip symmetric: odd only.
+    const auto quiet = Scope::simulate (1, -6.0, 0.0, 300.0, 0.01);
+    EXPECT_LT (quiet.harmonicsDb[1], -60.0f);
+    const auto tubeLow = Scope::simulate (1, 6.0, 0.0, 300.0, 0.3);
+    const auto tubeHigh = Scope::simulate (1, 6.0, 0.0, 300.0, 0.9);
+    EXPECT_GT (tubeHigh.harmonicsDb[1], tubeLow.harmonicsDb[1]);
+    EXPECT_GT (tubeHigh.harmonicsDb[1], -40.0f);
+    const auto clip = Scope::simulate (3, 12.0, 0.0, 300.0, 0.9);
+    EXPECT_GT (clip.harmonicsDb[2], -40.0f);
+    EXPECT_LT (clip.harmonicsDb[1], clip.harmonicsDb[2] - 30.0f);
+    // Asymmetry toward even brings the 2nd up on Clip.
+    const auto clipEven = Scope::simulate (3, 12.0, 80.0, 300.0, 0.9);
+    EXPECT_GT (clipEven.harmonicsDb[1], clip.harmonicsDb[1] + 20.0f);
 }
 
 // ---- Bypass ----

@@ -130,9 +130,10 @@ void Knob::paint (juce::Graphics& g)
         juce::AttributedString s;
         s.setJustification (juce::Justification::centred);
         const auto font = fonts::mono (10.5f);
-        s.append (formatDb (main->value()), font, colours::mid.withAlpha (editingSide() ? 0.45f : 1.0f));
+        auto text = [this] (float v) { return style.format ? style.format (v) : formatDb (v); };
+        s.append (text (main->value()), font, colours::mid.withAlpha (editingSide() ? 0.45f : 1.0f));
         s.append (" / ", font, colours::inkDim);
-        s.append (formatDb (side->value()), font, colours::side.withAlpha (editingSide() ? 1.0f : 0.45f));
+        s.append (text (side->value()), font, colours::side.withAlpha (editingSide() ? 1.0f : 0.45f));
         s.draw (g, readout.expanded (12.0f, 0.0f));
     }
     else
@@ -192,6 +193,17 @@ void Knob::paintRing (juce::Graphics& g, juce::Rectangle<float> k, float t) cons
                     centreMark = true;
             }
         }
+        else if (style.ring == Ring::copperBi)
+        {
+            const auto v = main->value();
+            const auto& range = main->param.getNormalisableRange();
+            const auto zero = main->param.convertTo0to1 (0.0f) * (numDots - 1);
+            const auto eps = (range.end - range.start) * 0.002f;
+            if ((i >= zero && i <= litIndex && v > eps) || (i <= zero && i >= litIndex && v < -eps))
+                on = colours::copperHi;
+            if (std::abs (i - zero) < 0.5f && ! on.has_value())
+                centreMark = true;
+        }
         else if (style.ring == Ring::copper)
         {
             if (i <= litIndex && t > 1.0e-6f)
@@ -215,7 +227,7 @@ void Knob::paintRing (juce::Graphics& g, juce::Rectangle<float> k, float t) cons
     if (! style.scale.empty())
     {
         g.setFont (fonts::mono (7.5f));
-        g.setColour (colours::inkDim);
+        g.setColour (style.onCopper || style.ring == Ring::copper || style.ring == Ring::copperBi ? juce::Colour (0x99ffecd6) : colours::inkDim);
         for (auto v : style.scale)
         {
             const auto a = angleFor (main->param.convertTo0to1 (v));
@@ -231,7 +243,7 @@ void Knob::paintBody (juce::Graphics& g, juce::Rectangle<float> k, float t) cons
     const auto s = k.getWidth();
     const auto c = k.getCentre();
     const auto r = s * 0.31f;
-    const bool copper = style.ring == Ring::copper;
+    const bool copper = style.ring == Ring::copper || style.ring == Ring::copperBi;
 
     auto knurl = [&] (float radius)
     {
@@ -287,6 +299,8 @@ void Knob::mouseDown (const juce::MouseEvent& e)
 {
     if (e.mods.isPopupMenu())
         return;
+    if (onGrab)
+        onGrab();
     dragging = true;
     dragStart = target().normalised();
     target().attachment.beginGesture();
@@ -323,6 +337,8 @@ void Knob::nudge (float delta)
 
 void Knob::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
+    if (onGrab)
+        onGrab();
     const auto step = e.mods.isShiftDown() ? 0.002f : 0.01f;
     const auto dir = (w.deltaY != 0.0f ? w.deltaY : w.deltaX) * (w.isReversed ? -1.0f : 1.0f);
     if (dir != 0.0f)
@@ -358,6 +374,7 @@ void paintButtonFace (juce::Graphics& g, juce::Rectangle<float> r, bool on, bool
         bottom = juce::Colour (0xffb9c3cd);
         glow = juce::Colour (0x40a0c8ff);
         if (copper) { top = juce::Colour (0xffffe2c4); bottom = juce::Colour (0xfff0b17c); glow = juce::Colour (0x66ffbe82); }
+        if (style == Switch::Style::solo) { top = juce::Colour (0xffffd89a); bottom = colours::amber; glow = colours::amber.withAlpha (0.35f); }
         if (style == Switch::Style::bypass) { top = juce::Colour (0xffff8a7f); bottom = colours::cut; glow = colours::cut.withAlpha (0.4f); }
         if (style == Switch::Style::mode && index == 1) { top = juce::Colour (0xffc7f1ff); bottom = colours::mid; }
         if (style == Switch::Style::mode && index == 2) { top = juce::Colour (0xffffd0a8); bottom = colours::side; }

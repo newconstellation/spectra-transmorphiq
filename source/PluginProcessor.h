@@ -66,6 +66,26 @@ public:
         return transientGainDb[static_cast<size_t> (band * 2 + (channel & 1))].load (std::memory_order_relaxed);
     }
 
+    /** Output samples (mono sum) for the spectrum analyzer. Returns how many were read. */
+    int readAnalyzer (float* dest, int maxSamples) noexcept;
+
+    /** The transient gain trace: one value every 2 ms per band and channel
+        (0 = Mid, 1 = Side), the gain in dB furthest from 0 over those 2 ms.
+        traceWritePosition() counts every step written; traceValue (band,
+        channel, position) reads the step at an earlier position (keep within
+        traceLength of the write position). */
+    static constexpr int traceLength = 1024;
+    static constexpr double traceStepSeconds = dsp::BandEngine::traceSeconds;
+    int traceWritePosition() const noexcept { return traceWrite.load (std::memory_order_acquire); }
+    float traceValue (int band, int channel, int position) const noexcept
+    {
+        return trace[(size_t) (((band * 2 + (channel & 1)) * traceLength) + (position & (traceLength - 1)))].load (std::memory_order_relaxed);
+    }
+
+    /** Peak level (linear, before the drive) of a band's signal where it
+        enters the saturator, since the last call: the Character Scope. */
+    float takeSaturatorInputPeak (int band) noexcept { return saturatorPeaks[(size_t) band].exchange (0.0f); }
+
     /** Solo one band (0..3) to hear only its region, or -1 for none. A
         monitoring aid: not a parameter, not saved, not automatable. */
     void setSoloBand (int band) noexcept { soloBand.store (band); }
@@ -89,6 +109,8 @@ private:
     void processWet (float* mid, float* side, int numSamples) noexcept;
     void processBypassed (juce::AudioBuffer<float>&, int numChannels) noexcept;
     void resetProcessingPath() noexcept;
+    void pushAnalyzer (const float* left, const float* right, int numSamples) noexcept;
+    void collectTelemetry() noexcept;
 
     std::atomic<float>* inputGain = nullptr;
     std::atomic<float>* outputGain = nullptr;
@@ -162,6 +184,14 @@ private:
     std::array<std::atomic<float>, 2> inputPeaks {}, outputPeaks {};
     std::array<std::atomic<float>, numBands * 2> transientGainDb {};
     std::atomic<int> soloBand { -1 };
+
+    static constexpr int analyzerSize = 16384;
+    juce::AbstractFifo analyzerFifo { analyzerSize };
+    std::array<float, analyzerSize> analyzerData {};
+    std::array<std::atomic<float>, numBands * 2 * traceLength> trace {};
+    std::atomic<int> traceWrite { 0 };
+    int bypassTraceSamples = 0;
+    std::array<std::atomic<float>, numBands> saturatorPeaks {};
     double currentSampleRate = 48000.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TransmorphiqProcessor)

@@ -20,7 +20,7 @@ namespace tmq::ui
 class Knob final : public juce::Component, public juce::SettableTooltipClient, private juce::Value::Listener
 {
 public:
-    enum class Ring { bipolar, unipolar, copper };
+    enum class Ring { bipolar, unipolar, copper, copperBi };
 
     struct Style
     {
@@ -39,6 +39,9 @@ public:
     /** M|S split: `mode` is the band's mode parameter (3 = split) and `edit`
         holds 0 (Mid) or 1 (Side). */
     void setSplit (juce::RangedAudioParameter& sideParam, juce::RangedAudioParameter& mode, juce::Value& edit);
+
+    /** Called when the knob is grabbed, scrolled or nudged (e.g. to focus its band). */
+    std::function<void()> onGrab;
 
     /** Dim and disable the knob while `when` returns true; `watch` triggers a re-check. */
     void setDimmedWhen (juce::RangedAudioParameter& watch, std::function<bool()> when, juce::String why);
@@ -80,7 +83,7 @@ private:
 class Switch final : public juce::Component, public juce::SettableTooltipClient, private juce::Value::Listener
 {
 public:
-    enum class Style { normal, mode, edit, copper, bypass };
+    enum class Style { normal, mode, edit, copper, bypass, solo };
 
     Switch (juce::StringArray labels, std::vector<float> widths, Style style = Style::normal);
     ~Switch() override;
