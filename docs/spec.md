@@ -164,7 +164,7 @@ triangle-weighted average over the last three inputs, plus second-order ADAA
 on Tape's and Iron's hysteresis clamp, which first-order ADAA left aliasing).
 Every mode pads to the same latency (`LatencyPad`), so switching never moves
 the plugin's latency. Results and reading: docs/adaa-measurements.md
-(`tm_alias`). The default stays ADAA until the listening test decides.
+(`tm_alias`). Default ADAA 2 since v0.0.9: J's listening test (2026-12-17) found 2x + ADAA 2 noticeably more open and wide in the top end.
 
 ## CPU
 

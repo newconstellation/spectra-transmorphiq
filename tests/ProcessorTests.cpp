@@ -109,7 +109,7 @@ TEST_F (ProcessorTest, DefaultsMatchThePlan)
     EXPECT_NEAR (valueOf (processor, "xo3"), 6000.0f, 0.01f);
     EXPECT_FLOAT_EQ (valueOf (processor, "order"), 0.0f);          // Transient > Saturation
     EXPECT_FLOAT_EQ (valueOf (processor, "os"), 1.0f);             // 2x
-    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 1.0f);             // first-order ADAA
+    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 2.0f);             // second-order ADAA
     EXPECT_FLOAT_EQ (valueOf (processor, "autogain"), 1.0f);
     EXPECT_FLOAT_EQ (valueOf (processor, "link"), 1.0f);
     for (int b = 0; b < tmq::numBands; ++b)
@@ -658,11 +658,11 @@ TEST_F (ProcessorTest, EditorShowsTheSessionSettings)
     };
     walk (*editor);
     ASSERT_TRUE (boxes.count ("Off") && boxes.count ("1x"));
-    EXPECT_EQ (boxes["Off"]->getText(), "ADAA");
+    EXPECT_EQ (boxes["Off"]->getText(), "ADAA 2");
     EXPECT_EQ (boxes["1x"]->getText(), "2x");
-    boxes["Off"]->setSelectedItemIndex (2, juce::sendNotificationSync);
+    boxes["Off"]->setSelectedItemIndex (1, juce::sendNotificationSync);
     boxes["1x"]->setSelectedItemIndex (0, juce::sendNotificationSync);
-    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 2.0f);
+    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 1.0f);
     EXPECT_FLOAT_EQ (valueOf (processor, "os"), 0.0f);
 }
 

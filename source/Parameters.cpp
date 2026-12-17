@@ -156,11 +156,11 @@ AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         // Changing it changes the plugin's latency, which hosts only handle
         // well while stopped: a session setting, not something to automate.
         AudioParameterChoiceAttributes().withAutomatable (false)));
-    // Prototype A/B for the saturators' anti-aliasing (Off / first- / second-
-    // order ADAA). The latency is the same in every mode; a session setting
-    // like Oversampling.
+    // The saturators' anti-aliasing (Off / first- / second-order ADAA).
+    // Default ADAA 2 (J's listening test, 2026-12-17). The latency is the
+    // same in every mode; a session setting like Oversampling.
     layout.add (std::make_unique<AudioParameterChoice> (pid (ids::antiAlias), "Anti-alias",
-        StringArray { "Off", "ADAA", "ADAA 2" }, 1,
+        StringArray { "Off", "ADAA", "ADAA 2" }, 2,
         AudioParameterChoiceAttributes().withAutomatable (false)));
     layout.add (std::make_unique<AudioParameterBool> (pid (ids::bypass), "Bypass", false));
 
