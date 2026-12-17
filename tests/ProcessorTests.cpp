@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <map>
 #include <vector>
 
 #include <cmath>
@@ -638,6 +639,31 @@ TEST_F (ProcessorTest, EditorOpensAndRenders)
         juce::FileOutputStream out (file);
         juce::PNGImageFormat().writeImageToStream (image, out);
     }
+}
+
+TEST_F (ProcessorTest, EditorShowsTheSessionSettings)
+{
+    // Oversampling and Anti-alias are not automatable, so the generic list
+    // leaves them out: the header carries them as menus.
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    std::map<juce::String, juce::ComboBox*> boxes;
+    std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
+    {
+        for (auto* child : c.getChildren())
+        {
+            if (auto* box = dynamic_cast<juce::ComboBox*> (child); box != nullptr && box->getNumItems() == 3)
+                boxes[box->getItemText (0)] = box;
+            walk (*child);
+        }
+    };
+    walk (*editor);
+    ASSERT_TRUE (boxes.count ("Off") && boxes.count ("1x"));
+    EXPECT_EQ (boxes["Off"]->getText(), "ADAA");
+    EXPECT_EQ (boxes["1x"]->getText(), "2x");
+    boxes["Off"]->setSelectedItemIndex (2, juce::sendNotificationSync);
+    boxes["1x"]->setSelectedItemIndex (0, juce::sendNotificationSync);
+    EXPECT_FLOAT_EQ (valueOf (processor, "aa"), 2.0f);
+    EXPECT_FLOAT_EQ (valueOf (processor, "os"), 0.0f);
 }
 
 // ---- Bypass ----
