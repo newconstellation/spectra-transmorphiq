@@ -5,7 +5,7 @@
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_localSystem="true"/>
-    <os-version min="11.0"/>
+    <os-version min="@MIN_OS@"/>
     <choices-outline>
         <line choice="au"/>
         <line choice="vst3"/>

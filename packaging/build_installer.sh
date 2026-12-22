@@ -31,12 +31,13 @@ bare()   { sed -nE "s/^[[:space:]]*$1 ([A-Za-z0-9]+).*/\1/p" CMakeLists.txt | he
 
 TARGET="$(sed -nE 's/^[[:space:]]*juce_add_plugin\(([A-Za-z0-9_]+).*/\1/p' CMakeLists.txt | head -n 1)"
 VERSION="$(sed -nE 's/^project\([A-Z_]+ VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+MIN_OS="$(sed -nE 's/^set\(CMAKE_OSX_DEPLOYMENT_TARGET "([0-9.]+)".*/\1/p' CMakeLists.txt)"
 NAME="$(quoted PRODUCT_NAME)"
 ID_BASE="$(quoted BUNDLE_ID)"
 TAGLINE="$(quoted DESCRIPTION)"
 CODE="$(bare PLUGIN_CODE)"
 MAKER="$(bare PLUGIN_MANUFACTURER_CODE)"
-for v in TARGET VERSION NAME ID_BASE TAGLINE CODE MAKER; do
+for v in TARGET VERSION MIN_OS NAME ID_BASE TAGLINE CODE MAKER; do
     [[ -n "${!v}" ]] || die "could not read $v from CMakeLists.txt"
 done
 PKG="$OUT_DIR/${NAME// /-}-$VERSION-macOS.pkg"
@@ -74,6 +75,9 @@ for b in "$AU" "$VST3"; do
     [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || die "$b is not universal ($archs)"
     built="$(plutil -extract CFBundleShortVersionString raw "$b/Contents/Info.plist")"
     [[ "$built" == "$VERSION" ]] || die "$b is version $built, CMakeLists.txt says $VERSION"
+    # Both architectures must run on the macOS version the installer promises.
+    minos="$(xcrun vtool -show-build "$b/Contents/MacOS/$NAME" | awk '$1 == "minos" { print $2 }' | sort -u | xargs)"
+    [[ "$minos" == "$MIN_OS" ]] || die "$b needs macOS $minos, CMakeLists.txt says $MIN_OS"
 done
 
 WORK="$(mktemp -d)"
@@ -118,7 +122,7 @@ component_pkg vst3 "/Library/Audio/Plug-Ins/VST3"
 
 # --- Installer window -------------------------------------------------------
 fill() {
-    sed -e "s/@VERSION@/$VERSION/g" -e "s/@ID@/$ID_BASE/g" -e "s/@NAME@/$NAME/g" \
+    sed -e "s/@VERSION@/$VERSION/g" -e "s/@ID@/$ID_BASE/g" -e "s/@MIN_OS@/$MIN_OS/g" -e "s/@NAME@/$NAME/g" \
         -e "s/@TITLE@/${NAME/ / | }/g" -e "s/@TAGLINE@/${TAGLINE//&/\\&amp;}/g" "$1"
 }
 mkdir "$WORK/resources"
