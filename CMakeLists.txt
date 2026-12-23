@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
 
+# Must come before project(), which otherwise fixes it to the build Mac's own version.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version")
+
 project(SPECTRA_TRANSMORPHIQ VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
 # Option names keep the SH_ prefix shared by the SPECTRA plugins, so the same
 # build commands work in both repositories.

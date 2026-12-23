@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>SPECTRA TRANSMORPHIQ @VERSION@</title>
+    <title>@NAME@ @VERSION@</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_localSystem="true"/>
-    <os-version min="11.0"/>
+    <os-version min="@MIN_OS@"/>
     <choices-outline>
         <line choice="au"/>
         <line choice="vst3"/>
     </choices-outline>
-    <choice id="au" title="Audio Unit (Logic, GarageBand, …)" description="Installs SPECTRA TRANSMORPHIQ.component in /Library/Audio/Plug-Ins/Components.">
+    <choice id="au" title="Audio Unit (Logic, GarageBand, …)" description="Installs @NAME@.component in /Library/Audio/Plug-Ins/Components.">
         <pkg-ref id="@ID@.au"/>
     </choice>
-    <choice id="vst3" title="VST3" description="Installs SPECTRA TRANSMORPHIQ.vst3 in /Library/Audio/Plug-Ins/VST3.">
+    <choice id="vst3" title="VST3" description="Installs @NAME@.vst3 in /Library/Audio/Plug-Ins/VST3.">
         <pkg-ref id="@ID@.vst3"/>
     </choice>
     <pkg-ref id="@ID@.au" version="@VERSION@">au.pkg</pkg-ref>
